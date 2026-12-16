@@ -64,7 +64,7 @@
 <body>
 <canvas id="out"></canvas>
 <div id="big" aria-live="polite"></div>
-<div id="hint" hidden>עכשיו רואים רק את המצלמה.<br>כדי להתחיל את הקנון: לחצי "צילום במה ריקה" וצאי מהתמונה ל-10 שניות.</div>
+<div id="hint" hidden></div>
 
 <aside id="panel" hidden>
   <h1>קנון תנועה</h1>
@@ -148,8 +148,9 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const S = Object.assign({ count: 4, delay: 2, sens: 0.08, gain: 1.2, auto: true, beats: 4, vol: 0.6, trim: 0, room: '', cut: true, form: 'same', spread: 0.9, mirror: true, cam: '' },
+const S = Object.assign({ count: 4, delay: 2, sens: 0.06, gain: 1.2, auto: true, beats: 4, vol: 0.6, trim: 0, room: '', cut: true, form: 'same', spread: 0.9, mirror: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.getItem('canon2') || '{}'); } catch { return {}; } })());
+if (!S.v) { S.v = 2; S.sens = 0.06; } // the meaning of this setting changed, so start it afresh
 const save = () => { try { localStorage.setItem('canon2', JSON.stringify(S)); } catch {} };
 
 /* ---------- WebGL ---------- */
@@ -166,15 +167,22 @@ out vec2 uv; void main(){ vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1); uv=p; gl_Po
 const FS_STORE = `#version 300 es
 precision highp float; in vec2 uv; out vec4 o;
 uniform sampler2D cam, bg; uniform vec3 light; uniform bool cut; uniform float th; uniform vec2 px;
-float diff(vec2 p){ vec3 c=texture(cam,p).rgb, b=min(texture(bg,p).rgb*light,vec3(1));
-  float k=clamp(dot(c,b)/max(dot(b,b),1e-4),.65,1.15); return length(c-b*k); }
+// The allowed difference shrinks with the light, or in a dim room the dancer would pass for background.
+// How far the colour is from the empty stage, in units of what still counts as background
+float far(vec3 c, vec3 b, float low){ vec3 g=vec3(.3,.59,.11);
+  float k=clamp(dot(c,b)/max(dot(b,b),1e-4),.65,1.15), lit=max(dot(c,g),dot(b,g));
+  return length(c-b*k)/max(th*clamp(lit/.4,.2,1.),low); }
+vec3 stage(vec2 p){ return min(texture(bg,p).rgb*light,vec3(1)); }
+float diff(vec2 p){ vec3 c=vec3(0),b=vec3(0); // averaging neighbours first cancels the camera's grain
+  for(int i=0;i<4;i++){ vec2 q=p+(vec2(i&1,i>>1)-.5)*px*3.; c+=texture(cam,q).rgb; b+=stage(q); }
+  return far(c/4.,b/4.,.026); }
 void main(){ vec3 c=texture(cam,uv).rgb; if(!cut){ o=vec4(c,1); return; }
-  float d=diff(uv)*2., n=2.;
-  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) if(x!=0||y!=0){ d+=diff(uv+vec2(x,y)*px*2.); n+=1.; }
-  float a=smoothstep(th*.75,th*1.35,d/n);
+  vec3 cs=c*2., bs=stage(uv)*2.; float n=2.;
+  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) if(x!=0||y!=0){ vec2 q=uv+vec2(x,y)*px*2.; cs+=texture(cam,q).rgb; bs+=stage(q); n+=1.; }
+  float a=smoothstep(.75,1.35,far(cs/n,bs/n,.02));
   if(a<.99) for(int k=0;k<4;k++){ vec2 v=k==0?vec2(1,0):k==1?vec2(0,1):k==2?vec2(.7,.7):vec2(.7,-.7);
     for(float q=.005;q<.012;q*=2.){ vec2 e=v*q*vec2(px.x/px.y,1);
-      a=max(a,smoothstep(th*.9,th*1.5,min(diff(uv+e),diff(uv-e)))); } }
+      a=max(a,smoothstep(.9,1.5,min(diff(uv+e),diff(uv-e)))); } }
   o=vec4(c*a,a); }`;
 const FS_COPY = `#version 300 es
 precision highp float; in vec2 uv; out vec4 o; uniform sampler2D cam; uniform float w;
@@ -592,6 +600,24 @@ async function captureBackground() {
 }
 function say(t, text = typeof t === 'string') { $('big').textContent = t; $('big').classList.toggle('text', text); }
 
+// Once a second, check that somebody is visible. After 10 seconds with nobody, explain what to do.
+let lost = false, empty = 0, lookFbo = null, lookTex = null;
+function lookForDancer() {
+  if (!bgReady || !S.cut || capturing || !frames.length) { empty = 0; lost = false; return; }
+  const W = 64, H = 36, f = frames[frames.length - 1], px = new Uint8Array(W * H * 4);
+  if (!lookFbo) { lookFbo = gl.createFramebuffer(); lookTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, lookTex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, W, H); gl.bindFramebuffer(gl.FRAMEBUFFER, lookFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, lookTex, 0); }
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo); gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, f.tex, 0, f.l);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, lookFbo);
+  gl.blitFramebuffer(0, 0, tier.w, tier.h, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, lookFbo); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  let seen = 0; for (let i = 3; i < px.length; i += 4) if (px[i] > 128) seen++;
+  empty = seen < W * H * .004 ? empty + 1 : 0;
+  const was = lost; lost = empty >= 10; if (was !== lost) refresh();
+}
+setInterval(lookForDancer, 1000);
+
 /* ---------- Projection ---------- */
 function frameAt(t) {
   let a = 0, b = frames.length - 1;
@@ -666,7 +692,9 @@ function refresh() {
   $('metroNote').textContent = `${S.beats === 1 ? 'פעימה אחת' : S.beats + ' פעימות'}, ואז הרקדנית הבאה נכנסת. הקצב: ${bpm} בדקה.` + (bpm > 300 ? ' זה מהיר מאוד, כדאי לבחור פחות פעימות.' : '');
   document.querySelectorAll('#form button').forEach(b => b.setAttribute('aria-pressed', b.dataset.f === S.form));
   $('spreadBox').hidden = S.form === 'same'; $('sensBox').hidden = !bgReady || !S.cut; $('cut').checked = S.cut; $('auto').checked = S.auto;
-  $('hint').hidden = !stream || !!demo || !S.cut || bgReady || capturing;
+  $('hint').hidden = !stream || !!demo || !S.cut || capturing || (bgReady && !lost);
+  $('hint').innerText = bgReady ? 'הקנון לא מזהה אף אחד בתמונה.\nאם את מול המצלמה: הנמיכי את "ניקוי שאריות רקע", או לחצי שוב "צילום במה ריקה" וצאי מהתמונה.'
+    : 'עכשיו רואים רק את המצלמה.\nכדי להתחיל את הקנון: לחצי "צילום במה ריקה" וצאי מהתמונה ל-10 שניות.';
   $('formNote').textContent = { same: 'כולן באותה במה. אם תלכי במסלול, העותקים ילכו אחרייך בדיוק באותו מסלול.',
     row: 'כל עותק עומד במקום אחר בשורה. הכי טוב כשאת רוקדת במקום.',
     circle: 'העותקים מסודרים סביב מעגל: את מקדימה, והאחרות מסביב ומאחור. הכי טוב כשאת רוקדת במקום.' }[S.form];
