@@ -99,7 +99,7 @@
       <label class="check"><input id="auto" type="checkbox"> בהירות אוטומטית</label></div>
   </div>
   <div><div class="label">מה רואים מאחור</div>
-    <div class="seg" id="look"><button data-v="">רקע שחור</button><button data-v="1">החדר</button></div>
+    <div class="seg" id="look"><button data-v="1">הבמה</button><button data-v="">רקע שחור</button></div>
     <p class="note" id="lookNote"></p></div>
   <div><div class="label">סידור על הקיר</div>
     <div class="seg" id="form">
@@ -161,11 +161,12 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const S = Object.assign({ count: 4, delay: 2, sens: 0.06, gain: 1.2, auto: true, beats: 4, vol: 0.6, trim: 0, room: '', cut: true, back: false, form: 'same', spread: 0.9, mirror: true, cam: '' },
+const S = Object.assign({ count: 4, delay: 2, sens: 0.06, gain: 1.2, auto: true, beats: 4, vol: 0.6, trim: 0, room: '', cut: true, back: true, form: 'same', spread: 0.9, mirror: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.getItem('canon2') || '{}'); } catch { return {}; } })());
 if (!S.v) { S.v = 2; S.sens = 0.06; } // the meaning of this setting changed, so start it afresh
 if (!S.cut) S.back = true; // "only my body" used to be a switch; switched off now means: with the room
 S.cut = true;
+if (!(S.v >= 3)) { S.v = 3; S.back = true; } // the stage shows by default; whoever picked black before gets it once, and can still choose
 // A damaged or out-of-range saved setting goes back to its starting value instead of breaking the page
 { const D = { count: 4, delay: 2, sens: 0.06, gain: 1.2, beats: 4, vol: 0.6, trim: 0, spread: 0.9 };
   for (const k in D) { const el = $(k), v = S[k]; S[k] = typeof v === 'number' && isFinite(v) ? Math.min(+el.max, Math.max(+el.min, v)) : D[k]; }
@@ -804,7 +805,7 @@ function checkStage(now) {
   }
   const t = performance.now(); if (off < n * .3) moved = 0; else if (!moved) moved = t;
   if (moved && t - moved > 5000) { moved = 0; bgReady = false; jot('the empty stage no longer fits'); refresh();
-    say('המצלמה או התאורה זזו. ממשיכה בלי הבמה הריקה.'); setTimeout(() => capturing || stuck || say(''), 4000); }
+    say('המצלמה או התאורה זזו. הקנון ממשיך כרגיל.'); setTimeout(() => capturing || stuck || say(''), 4000); }
 }
 // Brightness that brings the dancer (or the whole picture, before the empty stage) to mid tone
 function autoGain(now) {
@@ -849,7 +850,7 @@ async function captureBackground() {
     if (!await Promise.race([new Promise(r => { avgDone = () => r(true); avgLeft = AVG; }), wait(8000)])) throw new Error('no pictures');
     tinyBg = tinyNow(); light = [1, 1, 1];
     // A stage photo with a person in it would later hide parts of her body
-    if (ai && whoT > from) { end = 'היית בתמונה, אז הבמה לא נשמרה. הקנון עובד גם בלעדיה.'; jot('somebody stood in the empty stage'); }
+    if (ai && whoT > from) { end = 'היית בתמונה, אז הצילום לא נשמר. הקנון ממשיך כרגיל.'; jot('somebody stood in the empty stage'); }
     else bgReady = true;
     restart();
   } catch (e) { avgLeft = 0; end = 'צילום הבמה לא הצליח. נסי שוב.'; jot('empty stage', e); }
@@ -1023,8 +1024,8 @@ function refresh() {
   document.querySelectorAll('#form button').forEach(b => b.setAttribute('aria-pressed', b.dataset.f === S.form));
   $('spreadBox').hidden = S.form === 'same'; $('sensBox').hidden = !bgReady; $('auto').checked = S.auto;
   document.querySelectorAll('#look button').forEach(b => b.setAttribute('aria-pressed', !!b.dataset.v === S.back));
-  $('lookNote').textContent = !S.back ? 'רואים רק את הרקדניות.' : S.form === 'same' ? 'רואים את החדר, אותך, ואת העותקים בתוכו.'
-    : 'החדר נלמד תוך כדי תנועה. אם נשאר בו צל שלך, זוזי קצת והוא ייעלם.';
+  $('lookNote').textContent = !S.back ? 'רואים רק את הרקדניות.' : S.form === 'same' ? 'רואים את הבמה, אותך, ואת העותקים עליה.'
+    : 'הבמה נלמדת תוך כדי תנועה. אם נשאר בו צל שלך, זוזי קצת והוא ייעלם.';
   $('tape').setAttribute('aria-pressed', !!tape); $('redDot').hidden = !tape;
   if (!tape) { $('tape').textContent = 'צילום הקנון'; $('tapeNote').textContent = 'מצלם את מה שמוקרן, בלי הלוח. הסאונד: המטרונום בלבד.'; }
   else $('tapeNote').textContent = 'מצלמת עכשיו. הנקודה האדומה לא מופיעה בסרטון.';
