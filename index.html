@@ -36,7 +36,7 @@
   .keys dt { color: #f3efe8; } .keys dd { margin: 0; }
   #big { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; text-align: center;
     font-size: min(16vw, 190px); font-weight: 600; text-shadow: 0 0 30px #000; }
-  #big.text { font-size: min(7vw, 64px); }
+  #big.text { font-size: min(6vw, 56px); padding: 0 24px; }
   #redDot { position: fixed; top: 18px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #e5342b; z-index: 4; }
   #hint { position: fixed; bottom: 24px; left: 24px; max-width: calc(100% - 370px); padding: 14px 20px; border-radius: 10px;
     background: rgba(22, 20, 24, .88); font-size: 22px; line-height: 1.5; }
@@ -63,7 +63,7 @@
   @media (pointer: coarse) { .keys { display: none; } input[type=range] { height: 40px; } }
   [hidden] { display: none !important; }
   /* The picture stands beside the controls, so nobody dances behind them */
-  @media (min-width: 761px) and (pointer: fine) { body:not(.hide):has(#panel:not([hidden])) canvas#out { right: auto; width: calc(100% - 320px); } }
+  @media (min-width: 761px) and (pointer: fine) { body:not(.hide):has(#panel:not([hidden])) :is(canvas#out, #big) { right: auto; width: calc(100% - 320px); } }
 </style>
 </head>
 <body>
@@ -124,6 +124,7 @@
     <dt>F</dt><dd>מסך מלא</dd>
   </dl>
   <p class="note" id="status"></p>
+  <button id="report">העתקת דוח תקלה</button>
 </aside>
 
 <div id="start">
@@ -133,7 +134,9 @@
   <button id="viaPhone">הטלפון יהיה המצלמה</button>
   <button id="demo">הדגמה בלי מצלמה</button>
   <button id="asPhone" class="quiet">המכשיר הזה הוא המצלמה של מחשב אחר</button>
+  <button id="rescue" hidden>שמירת צילום שנקטע בפעם הקודמת</button>
   <p id="err" role="alert"></p>
+  <button id="report2" class="quiet" hidden>העתקת דוח תקלה</button>
 </div>
 
 <div id="pair" class="sheet" hidden>
@@ -163,12 +166,32 @@ const S = Object.assign({ count: 4, delay: 2, sens: 0.06, gain: 1.2, auto: true,
 if (!S.v) { S.v = 2; S.sens = 0.06; } // the meaning of this setting changed, so start it afresh
 if (!S.cut) S.back = true; // "only my body" used to be a switch; switched off now means: with the room
 S.cut = true;
+// A damaged or out-of-range saved setting goes back to its starting value instead of breaking the page
+{ const D = { count: 4, delay: 2, sens: 0.06, gain: 1.2, beats: 4, vol: 0.6, trim: 0, spread: 0.9 };
+  for (const k in D) { const el = $(k), v = S[k]; S[k] = typeof v === 'number' && isFinite(v) ? Math.min(+el.max, Math.max(+el.min, v)) : D[k]; }
+  S.count = Math.round(S.count); S.beats = Math.round(S.beats);
+  for (const k of ['auto', 'back', 'mirror']) S[k] = !!S[k];
+  if (!['same', 'row', 'circle'].includes(S.form)) S.form = 'same';
+  if (!/^[a-z0-9]{6}$/.test(S.room)) S.room = '';
+  if (typeof S.cam !== 'string') S.cam = ''; }
+// A short diary of faults, kept only on this device, so a problem can be passed on exactly as it happened
+const LOG = (() => { try { const l = JSON.parse(localStorage.getItem('canonLog')); return Array.isArray(l) ? l.slice(-40) : []; } catch { return []; } })();
+let lastNote = '';
+function jot(what, e) {
+  const line = what + (e ? ` ${e.name || ''}: ${e.message || e}` : ''); if (line === lastNote) return; lastNote = line;
+  LOG.push(new Date().toLocaleString('sv') + ' ' + line.slice(0, 300)); if (LOG.length > 60) LOG.shift();
+  try { localStorage.setItem('canonLog', JSON.stringify(LOG)); } catch {}
+  if (e) console.warn(what, e);
+}
+addEventListener('error', e => jot('page error', e.error || e.message));
+addEventListener('unhandledrejection', e => jot('page error', e.reason));
 const save = () => { try { localStorage.setItem('canon2', JSON.stringify(S)); } catch {} };
 
 /* ---------- WebGL ---------- */
 const canvas = $('out');
 const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
 let camTex, bgTex, bgFbo, fbo, storeP, avgP, drawP, picP, roomP, roomTex, roomFbo, roomW = 0, roomH = 0;
+let glLost = false;
 const CHUNK = 32;            // frames per texture block
 let tier = null, frames = [], free = [], blocks = [], bgReady = false;
 
@@ -265,7 +288,8 @@ function initBackground(w, h) {
 /* ---------- Frame memory ---------- */
 // Long canons keep many frames, so picture size drops step by step to stay near 1.2 GB.
 const TIERS = [[1080, 30], [900, 30], [720, 30], [540, 30], [432, 30], [360, 30], [360, 20], [270, 20], [216, 15], [180, 12]];
-const PHONE = matchMedia('(pointer: coarse)').matches, MEMORY = PHONE ? 2.5e8 : 1.2e9;
+const PHONE = matchMedia('(pointer: coarse)').matches, START_MEMORY = PHONE ? 2.5e8 : 1.2e9;
+let MEMORY = START_MEMORY;
 const total = () => (S.count - 1) * S.delay;
 function pickTier() {
   const asp = video.videoWidth / video.videoHeight;
@@ -278,9 +302,16 @@ function pickTier() {
 let live = null;
 function restart() { free.push(...frames); frames = []; }
 function getSlot() {
-  if (!free.length) {
+  while (!free.length) {
+    while (gl.getError()); // forget older errors, so the next one speaks about this block
     const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, tier.w, tier.h, CHUNK); params(gl.TEXTURE_2D_ARRAY);
+    if (gl.getError() === gl.OUT_OF_MEMORY) { // a weaker graphics card: smaller copies instead of a black wall
+      gl.deleteTexture(tex); const was = tier; jot(`graphics memory full after ${blocks.length} blocks of ${tier.h}`);
+      MEMORY = Math.min(MEMORY * .6, Math.max(3e7, blocks.length * CHUNK * tier.w * tier.h * 4 * .8)); pickTier();
+      if (tier === was) { if (!frames.length) throw new Error('no graphics memory'); free.push(frames.shift()); }
+      continue;
+    }
     blocks.push(tex);
     for (let l = 0; l < CHUNK; l++) free.push({ tex, l, t: 0 });
   }
@@ -290,22 +321,43 @@ function getSlot() {
 /* ---------- Finding the body ---------- */
 // Google's MediaPipe finds the person in every picture, here on this device. Without it (a page opened
 // from a file, or a browser that cannot run it) the comparison with the empty stage does the work alone.
-let ai = null, aiLoad = null, whoTex = null, whoOn = false, whoT = 0, whoPx = null, whoBox = { x: 0, y: 0, s: 1 }, zoom = null, missed = 0, tries = 0, moves = 0, aiMs = 0, aiBad = 0;
+let ai = null, aiLoad = null, whoTex = null, whoOn = false, whoT = 0, whoPx = null, whoBox = { x: 0, y: 0, s: 1 }, zoom = null, missed = 0, tries = 0, moves = 0, aiMs = 0, aiBad = 0, aiRuns = 0, aiKind = '', aiFails = 0, aiNext = 0, aiCrashes = 0, aiSlow = 0;
 const ZOOM = 448, small = document.createElement('canvas'), sx = small.getContext('2d'); small.width = small.height = ZOOM;
+let whoLast = 0;
 const canCut = () => !!ai || bgReady;
-function loadAI() {
-  return aiLoad = aiLoad || (async () => {
-    if (!location.protocol.startsWith('http')) return;
+function loadAI(kind = aiKind || (PHONE ? 'lite' : 'full')) {
+  if (aiLoad || !location.protocol.startsWith('http')) return;
+  aiLoad = (async () => {
+    const old = ai;
     try {
-      say('טוענת זיהוי גוף', true);
-      const { PoseLandmarker } = await import('./ai/vision_bundle.mjs');
+      if (!old && !aiFails) say('טוענת זיהוי גוף', true);
+      const { PoseLandmarker } = await import('./ai/vision_bundle.mjs' + (aiFails ? '?' + aiFails : ''));
       const files = { wasmLoaderPath: 'ai/vision_wasm_internal.js', wasmBinaryPath: 'ai/vision_wasm_internal.wasm' };
       const make = delegate => PoseLandmarker.createFromOptions(files, { runningMode: 'VIDEO', numPoses: 1, outputSegmentationMasks: true,
-        baseOptions: { modelAssetPath: PHONE ? 'ai/pose_lite.task' : 'ai/pose_full.task', delegate } });
-      ai = await make('GPU').catch(() => make('CPU')); restart();
-    } catch (e) { console.warn('body detection is off', e); }
-    say(''); refresh();
+        baseOptions: { modelAssetPath: `ai/pose_${kind}.task`, delegate } });
+      // After repeated crashes on the graphics card, use the processor
+      const next = aiCrashes > 1 ? await make('CPU') : await make('GPU').catch(e => { jot('detector without graphics card', e); return make('CPU'); });
+      ai = next; aiKind = kind; aiRuns = aiMs = aiBad = aiSlow = aiFails = 0;
+      if (old) { try { old.close(); } catch {} } else restart();
+      keepOffline();
+    } catch (e) { jot('body detection did not load', e); aiNext = performance.now() + 1e4 * 2 ** aiFails++; }
+    if ($('big').textContent === 'טוענת זיהוי גוף') say('');
+    aiLoad = null; refresh();
   })();
+}
+addEventListener('online', () => { aiFails = Math.min(aiFails, 1); aiNext = 0; });
+// Make sure every file is really saved on this device, so "works without internet" is checked and not assumed
+let offline = false;
+async function keepOffline() {
+  try {
+    const c = await caches.open('canon');
+    for (const f of ['./', 'icon.png', 'ai/vision_bundle.mjs', 'ai/vision_wasm_internal.js', 'ai/vision_wasm_internal.wasm', `ai/pose_${aiKind}.task`]) {
+      const u = new URL(f, location.origin + location.pathname).href; if (await c.match(u)) continue;
+      const r = await fetch(u); if (!r.ok) throw new Error(f + ' ' + r.status); await c.put(u, r);
+    }
+    offline = true; if (navigator.userAgentData && navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  } catch (e) { offline = false; jot('not saved for offline use', e); }
+  showStatus();
 }
 // The detector sees a tiny square, so a dancer far from the camera gets lost in the whole picture.
 // While nobody is found, look through closer and closer squares. Once found, stay zoomed on the dancer.
@@ -322,7 +374,7 @@ function findBody() {
   sx.fillStyle = '#000'; sx.fillRect(0, 0, ZOOM, ZOOM); const k = ZOOM / zoom.s;
   sx.drawImage(video, -zoom.x * k, -zoom.y * k, W * k, H * k);
   try {
-    const res = ai.detectForVideo(small, now); // the callback form hands over empty outlines
+    const res = ai.detectForVideo(small, whoLast = Math.max(now, whoLast + .1)); // the callback form hands over empty outlines
     const m = res.segmentationMasks && res.segmentationMasks[0];
     let found = false;
     if (m) {
@@ -342,25 +394,39 @@ function findBody() {
     }
     if (!found) missed++;
     res.close(); aiBad = 0;
-  } catch (e) { if (++aiBad > 20) { console.warn('body detection stopped', e); ai = null; whoOn = false; refresh(); } }
+  } catch (e) { if (++aiBad > 20) { // start the detector again instead of losing her for the rest of the rehearsal
+    jot('body detection stopped', e); try { ai.close(); } catch {} ai = null; whoPx = null; whoOn = false; aiBad = 0;
+    if (++aiCrashes < 4) loadAI(); refresh(); } }
   // A single missed picture should not make her blink, so the last outline holds for a moment
   const on = now - whoT < 300;
   if (whoOn && !on) { whoPx = null; gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, whoTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4)); gl.activeTexture(gl.TEXTURE0); }
-  whoOn = on; aiMs += (performance.now() - now - aiMs) * .05;
+  whoOn = on; const took = performance.now() - now; // the first few are slow while the graphics card warms up
+  if (++aiRuns > 10) aiMs = aiRuns === 11 ? took : aiMs + (took - aiMs) * .05;
 }
 
 /* ---------- Camera ---------- */
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
 let capturing = false, stream = null, demo = null, nextT = 0, fpsCount = 0, fpsSince = 0, fpsShown = 0, avgLeft = 0, avgDone = null;
 
-async function openCamera(id) {
-  hangUp();
+let opening = 0, wantPhone = false; // only the newest request to open a camera counts
+const closed = () => Object.assign(new Error('closed'), { name: 'Closed' });
+async function grab(want) {
+  const md = navigator.mediaDevices; if (!md || !md.getUserMedia) throw Object.assign(new Error('no camera access'), { name: 'NoAccess' });
+  try { return await md.getUserMedia({ audio: false, video: want }); }
+  catch (e) { // phones cannot hold two cameras at once: let go of the old one and try again
+    if (!stream || demo || remote || !['NotReadableError', 'AbortError'].includes(e.name)) throw e;
+    stream.getTracks().forEach(t => t.stop()); await wait(300); return md.getUserMedia({ audio: false, video: want }); }
+}
+async function openCamera(id, again) {
+  const my = ++opening;
   const base = { width: { ideal: PHONE ? 1280 : 1920 }, height: { ideal: PHONE ? 720 : 1080 }, frameRate: { ideal: 30 }, facingMode: 'user' };
   let s;
-  try { s = await navigator.mediaDevices.getUserMedia({ audio: false, video: id ? { ...base, facingMode: undefined, deviceId: { exact: id } } : base }); }
-  catch (e) { if (!id || e.name === 'NotAllowedError') throw e; s = await navigator.mediaDevices.getUserMedia({ audio: false, video: base }); }
-  await useStream(s);
+  try { s = await grab(id ? { ...base, facingMode: undefined, deviceId: { exact: id } } : base); }
+  catch (e) { if (!id || again || ['NotAllowedError', 'NoAccess'].includes(e.name)) throw e; s = await grab(base); }
+  if (my !== opening) { s.getTracks().forEach(t => t.stop()); throw closed(); }
+  wantPhone = false; hangUp();
+  await useStream(s, again);
   S.cam = s.getVideoTracks()[0].getSettings().deviceId || ''; save(); await listCameras();
 }
 let known = null;
@@ -378,14 +444,50 @@ async function listCameras() {
 if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => { if (stream && !demo) listCameras(); });
 async function useStream(s, keep) {
   if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = s; video.srcObject = s; await video.play();
-  s.getVideoTracks()[0].onended = () => say('המצלמה התנתקה');
-  lag = 0; say(''); zoom = null; roomW = 0;
+  stream = s; video.srcObject = s; lastPic = performance.now(); slowCam = 0; eased = false;
+  s.getVideoTracks()[0].onended = () => { if (s === stream) lastPic = -1e9; }; // the watch below opens it again
+  if (!await Promise.race([video.play().then(() => true, e => { if (s !== stream) throw closed(); throw e; }), wait(8000)]))
+    throw Object.assign(new Error('no picture'), { name: 'NoPicture' });
+  if (s !== stream) throw closed();
+  jot(`camera ${video.videoWidth}x${video.videoHeight}${remote ? ' phone' : ''}`);
+  lag = 0; stuck = false; say(''); zoom = null; roomW = 0;
   if (!(keep && bgReady && tier && Math.abs(video.videoWidth / video.videoHeight - tier.asp) < .01)) {
     tier = null; bgReady = false; light = [1, 1, 1]; seenH = video.videoHeight; pickTier(); initBackground(video.videoWidth, video.videoHeight);
   }
   autoExposure(); refresh();
 }
+// Once a second: is the picture still moving, is the computer keeping up, is the detector alive?
+let lastPic = 0, stuck = false, reopen = 0, reopening = false, reopenAt = 0, slowCam = 0, eased = false, lastWatch = 0;
+async function watch() {
+  const now = performance.now();
+  // A busy moment of the computer itself, such as loading the detector, is not a camera fault
+  const late = now - lastWatch > 1700; lastWatch = now;
+  if (!running || document.hidden || demo || glLost || late || aiLoad) { lastPic = Math.max(lastPic, now - 1000); return; }
+  if (now - lastPic > 2500) {
+    if (!stuck) { stuck = true; reopen = 0; reopenAt = now; jot('picture stopped' + (remote ? ' phone' : '')); }
+    if (remote) return say('התמונה מהטלפון נעצרה. בדקי שהמסך שלו דולק ושהדף פתוח.');
+    if (now < reopenAt || reopening) return;
+    reopenAt = now + Math.min(15000, 3000 * 2 ** reopen++);
+    say('המצלמה נעצרה. מפעילה אותה מחדש.');
+    reopening = true; stream.getTracks().forEach(t => t.stop());
+    try { await openCamera(S.cam, true); jot('camera is back'); }
+    catch (e) { if (e.name === 'Closed') return; jot('camera did not reopen', e); lastPic = -1e9;
+      say(e.name === 'NotAllowedError' ? 'אין אישור למצלמה. אשרי אותה ורענני את הדף.' : 'המצלמה לא מגיבה. בדקי את הכבל, או בחרי מצלמה אחרת ברשימה.'); }
+    finally { reopening = false; }
+    return;
+  }
+  if (stuck) { stuck = false; say(''); }
+  if (!ai && !aiLoad && aiFails && aiFails < 6 && now > aiNext) loadAI();
+  // Eight slow seconds in a row: change to the lighter detector
+  aiSlow = ai && aiKind === 'full' && aiMs > 45 ? aiSlow + 1 : 0;
+  if (aiSlow > 8) { aiSlow = 0; jot(`detector takes ${Math.round(aiMs)} ms, using the light one`); loadAI('lite'); }
+  // A webcam that cannot deliver full HD fast enough moves better at a smaller size
+  slowCam = !remote && !eased && aiMs < 40 && fpsShown && fpsShown < 17 && video.videoHeight > 720 ? slowCam + 1 : 0;
+  if (slowCam > 10) { eased = true; seenH = 0; jot(`camera gives ${fpsShown} pictures a second, asking for a smaller size`);
+    stream.getVideoTracks()[0].applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }).catch(e => jot('smaller size refused', e)); }
+}
+setInterval(watch, 1000);
+document.addEventListener('visibilitychange', () => { lastPic = Math.max(lastPic, performance.now()); if (!document.hidden && audio && metroTimer) audio.resume(); });
 function boxFor(u) { const W = video.videoWidth, H = video.videoHeight, b = whoBox; gl.uniform4f(u, b.x / W, 1 - (b.y + b.s) / H, b.s / W, b.s / H); }
 function learnRoom() {
   if (!S.back || S.form === 'same' || capturing) return;
@@ -427,9 +529,13 @@ function seenAt(meta) {
   lag = lag ? lag + (ms - lag) * .05 : ms;
   return (now - ms) / 1000;
 }
+const nextPicture = () => video.requestVideoFrameCallback ? video.requestVideoFrameCallback(onFrame)
+  : requestAnimationFrame(() => { if (video.currentTime === shownAt) return nextPicture(); shownAt = video.currentTime; onFrame(); });
+let shownAt = -1;
 function onFrame(_, meta) {
-  video.requestVideoFrameCallback(onFrame);
-  if (!tier || !video.videoWidth) return;
+  nextPicture();
+  if (video.readyState > 1) lastPic = Math.max(lastPic, performance.now());
+  if (!tier || !video.videoWidth || glLost) return;
   if (Math.abs(video.videoWidth / video.videoHeight - tier.asp) > .01) { // phone cameras can rotate
     bgReady = false; seenH = video.videoHeight; pickTier(); initBackground(video.videoWidth, video.videoHeight); refresh();
   }
@@ -438,7 +544,8 @@ function onFrame(_, meta) {
   fpsCount++;
   if (now - fpsSince > 1) { fpsShown = Math.round(fpsCount / (now - fpsSince)); fpsCount = 0; fpsSince = now; showStatus(); }
   if (now < nextT - .004) return;
-  nextT = Math.max(nextT + 1 / tier.fps, now - .03);
+  // Leave the computer room to breathe when detection is slow, or everything stutters
+  nextT = Math.max(nextT + Math.max(1 / tier.fps, ai ? aiMs * .0012 : 0), now - .03);
 
   gl.disable(gl.BLEND);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex);
@@ -501,7 +608,8 @@ function openRoom() {
     else if (m.type === 'LOST') { if (!pc) $('pairState').textContent = 'אין חיבור לאינטרנט. מנסה שוב.'; }
     else if (m.type === 'ID-TAKEN') { // this code is open in another window: take a new one
       if (++taken > 2) { taken = 0; room.close(); room = null; S.room = ''; openRoom(); } }
-    else if (m.type === 'OFFER') answer(m.src, m.payload).catch(console.error);
+    else if (m.type === 'OFFER') { // after choosing another camera, a phone left open must not take over
+      if (wantPhone || !$('pair').hidden) answer(m.src, m.payload).catch(e => jot('phone link', e)); }
     else if (m.type === 'CANDIDATE' && m.src === caller && m.payload.connectionId === 'mc_' + attempt) {
       if (pc && pc.remoteDescription) pc.addIceCandidate(m.payload.candidate).catch(() => {}); else early.push(m.payload.candidate); }
   });
@@ -509,7 +617,7 @@ function openRoom() {
 function hangUp() { remote = false; clearInterval(statsTimer); if (pc) { pc.onconnectionstatechange = null; pc.close(); pc = null; } }
 async function answer(src, { sdp, connectionId, metadata }) {
   const n = connectionId.slice(3), keep = metadata && metadata.keep;
-  const same = src === caller && keep; hangUp();
+  const same = src === caller && keep; byPhone = remote; hangUp(); remote = byPhone; // still the phone's turn while it reconnects
   caller = src; attempt = n; early = [];
   const me = pc = new RTCPeerConnection(ICE);
   me.onicecandidate = e => e.candidate && room.send('CANDIDATE', src, note(n, { candidate: e.candidate.toJSON() }));
@@ -521,10 +629,10 @@ async function answer(src, { sdp, connectionId, metadata }) {
     try { e.receiver.jitterBufferTarget = 0; } catch {} try { e.receiver.playoutDelayHint = 0; } catch {}
     try {
       const s = new MediaStream([e.track]); $('pairState').textContent = 'הטלפון נמצא. מקבלת תמונה';
-      remote = true; if (demo) { demo = null; $('cam').parentElement.hidden = false; }
+      opening++; remote = wantPhone = true; if (demo) { demo = null; $('cam').parentElement.hidden = false; }
       await useStream(s, same); if (me !== pc) return;
       $('pair').hidden = true; await listCameras(); if (arrived) arrived(); arrived = null;
-    } catch (err) { console.error(err); }
+    } catch (err) { if (err.name !== 'Closed') jot('phone picture', err); }
   };
   await me.setRemoteDescription(sdp); early.forEach(c => me.addIceCandidate(c).catch(() => {}));
   await me.setLocalDescription(await me.createAnswer());
@@ -544,7 +652,7 @@ async function answer(src, { sdp, connectionId, metadata }) {
   }, 1000);
 }
 function pairPhone() { openRoom(); return new Promise((ok, no) => { arrived = ok; refused = no; }); }
-$('pairClose').onclick = () => { $('pair').hidden = true; arrived = null; if (refused) refused(Object.assign(new Error('closed'), { name: 'Closed' })); refused = null; };
+$('pairClose').onclick = () => { $('pair').hidden = true; arrived = null; if (refused) refused(closed()); refused = null; };
 $('pairBtn').onclick = () => pairPhone().catch(() => {});
 
 // Phone side
@@ -558,7 +666,8 @@ async function phoneCamera() {
   if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
   cam.stream = await navigator.mediaDevices.getUserMedia({ audio: false,
     video: { facingMode: { ideal: cam.facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
-  cam.stream.getVideoTracks()[0].contentHint = 'motion';
+  const track = cam.stream.getVideoTracks()[0]; track.contentHint = 'motion';
+  track.onended = () => { if (!document.hidden) revive(); }; // another app took the camera
   $('preview').srcObject = cam.stream; $('preview').hidden = false; $('preview').play().catch(() => {});
 }
 async function phoneStart() {
@@ -566,7 +675,7 @@ async function phoneStart() {
   if (cam.code.length !== 6) { cam.code = ''; return tell('צריך להקליד את 6 התווים שמופיעים במחשב'); }
   $('phoneGo').disabled = true;
   try { await phoneCamera(); } catch (e) {
-    console.error(e); $('phoneGo').disabled = false;
+    jot('phone camera', e); $('phoneGo').disabled = false;
     return tell(e.name === 'NotAllowedError' ? 'אין אישור למצלמה. אשרי אותה ולחצי שוב.' : 'המצלמה לא נפתחה. סגרי אפליקציות אחרות ולחצי שוב.'); }
   $('phoneGo').hidden = $('codeIn').hidden = true; $('phoneFlip').hidden = false;
   stayAwake(); tell('מחפשת את המחשב');
@@ -574,9 +683,15 @@ async function phoneStart() {
     if (m.type === 'OPEN') { if (!cam.pc || cam.pc.connectionState !== 'connected') call(); }
     else if (m.type === 'LOST') { if (!cam.pc || cam.pc.connectionState !== 'connected') tell('אין חיבור לאינטרנט. מנסה שוב.'); }
     else if (m.payload && m.payload.connectionId !== 'mc_' + cam.n) return;
-    else if (m.type === 'ANSWER') heard(m.payload.sdp.sdp).catch(console.error);
+    else if (m.type === 'ANSWER') heard(m.payload.sdp.sdp).catch(e => jot('computer link', e));
     else if (m.type === 'CANDIDATE') { if (cam.pc.remoteDescription) cam.pc.addIceCandidate(m.payload.candidate).catch(() => {}); else cam.early.push(m.payload.candidate); }
   });
+}
+async function revive() {
+  for (let n = 0; n < 20 && !document.hidden && cam.stream.getVideoTracks()[0].readyState === 'ended'; n++) {
+    tell('המצלמה נעצרה. מפעילה אותה מחדש.');
+    try { await phoneCamera(); call(); return; } catch (e) { jot('phone camera', e); await wait(3000); }
+  }
 }
 const stayAwake = () => navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {});
 async function call() {
@@ -609,10 +724,12 @@ async function heard(sdp) {
 $('phoneGo').onclick = phoneStart;
 $('phoneFlip').onclick = async () => {
   cam.facing = cam.facing === 'user' ? 'environment' : 'user'; cam.keep = false; // new view, so a new empty stage
-  try { await phoneCamera(); call(); } catch (e) { console.error(e); tell('המצלמה השנייה לא נפתחה.'); } };
-document.addEventListener('visibilitychange', async () => {
-  if (document.hidden || !cam.stream) return; stayAwake();
-  if (cam.stream.getVideoTracks()[0].readyState === 'ended') { try { await phoneCamera(); call(); } catch (e) { console.error(e); } } });
+  try { await phoneCamera(); call(); } catch (e) { jot('other phone camera', e);
+    cam.facing = cam.facing === 'user' ? 'environment' : 'user';
+    try { await phoneCamera(); call(); } catch (e2) { jot('phone camera', e2); return tell('המצלמה לא נפתחה. רענני את הדף.'); }
+    tell('המצלמה השנייה לא נפתחה, אז חזרתי לקודמת.'); } };
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !cam.stream) return; stayAwake(); revive(); });
 
 // QR code, fixed at version 4 level L: room for 78 characters, enough for the address and code
 function drawQR(c, text) {
@@ -673,13 +790,28 @@ const tiny = document.createElement('canvas'); tiny.width = 32; tiny.height = 18
 const tx = tiny.getContext('2d', { willReadFrequently: true });
 let tinyBg = null, light = [1, 1, 1], lightN = 0;
 const tinyNow = () => { tx.drawImage(video, 0, 0, 32, 18); return tx.getImageData(0, 0, 32, 18).data; };
+const onBody = p => { const b = whoBox, x = Math.floor((((p % 32) + .5) / 32 * video.videoWidth - b.x) / b.s * ZOOM), y = Math.floor((((p >> 5) + .5) / 18 * video.videoHeight - b.y) / b.s * ZOOM);
+  return x >= 0 && y >= 0 && x < ZOOM && y < ZOOM && whoPx[y * ZOOM + x] > 127; };
+// If the camera was bumped, the empty stage no longer fits and would bring in pieces of the room. Drop it.
+let moved = 0;
+function checkStage(now) {
+  if (!ai || capturing) { moved = 0; return; }
+  let off = 0, n = 0;
+  for (let i = 0; i < now.length; i += 4) {
+    if (whoPx && onBody(i / 4)) continue; n++;
+    let d = 0; for (let c = 0; c < 3; c++) d += Math.abs(now[i + c] - Math.min(255, tinyBg[i + c] * light[c]));
+    if (d / 765 > .1) off++;
+  }
+  const t = performance.now(); if (off < n * .3) moved = 0; else if (!moved) moved = t;
+  if (moved && t - moved > 5000) { moved = 0; bgReady = false; jot('the empty stage no longer fits'); refresh();
+    say('המצלמה או התאורה זזו. ממשיכה בלי הבמה הריקה.'); setTimeout(() => capturing || stuck || say(''), 4000); }
+}
 // Brightness that brings the dancer (or the whole picture, before the empty stage) to mid tone
 function autoGain(now) {
   let sum = 0, n = 0;
   for (let i = 0; i < now.length; i += 4) {
     if (whoPx) {
-      const p = i / 4, b = whoBox, x = Math.floor((((p % 32) + .5) / 32 * video.videoWidth - b.x) / b.s * ZOOM), y = Math.floor((((p >> 5) + .5) / 18 * video.videoHeight - b.y) / b.s * ZOOM);
-      if (x < 0 || y < 0 || x >= ZOOM || y >= ZOOM || whoPx[y * ZOOM + x] < 128) continue;
+      if (!onBody(i / 4)) continue;
     } else if (bgReady && tinyBg) {
       let diff = 0; for (let c = 0; c < 3; c++) diff += Math.abs(now[i + c] - Math.min(255, tinyBg[i + c] * light[c]));
       if (diff / 765 < S.sens * .7) continue;
@@ -702,27 +834,35 @@ function followLight() {
     q.sort((a, b) => a - b);
     light[ch] += (Math.min(4, Math.max(.25, q[q.length >> 1])) - light[ch]) * .5;
   }
+  checkStage(now);
 }
 async function captureBackground() {
   if (capturing || !stream) return; capturing = true; S.cut = true;
   $('bgBtn').disabled = true; $('hint').hidden = true;
   if (demo) demo.hidden = true;
-  await autoExposure();
-  for (let n = demo ? 1 : 7; n > 0; n--) { say(n); await wait(1000); }
-  say('מצלמת במה ריקה', true); await wait(700);
-  bgReady = false; initBackground(video.videoWidth, video.videoHeight);
-  await new Promise(r => { avgDone = r; avgLeft = AVG; });
-  tinyBg = tinyNow(); light = [1, 1, 1]; bgReady = true; restart(); refresh();
+  let end = 'אפשר להיכנס';
+  try {
+    await autoExposure();
+    for (let n = demo ? 1 : 7; n > 0; n--) { say(n); await wait(1000); }
+    say('מצלמת במה ריקה', true); await wait(700);
+    bgReady = false; initBackground(video.videoWidth, video.videoHeight); const from = performance.now();
+    if (!await Promise.race([new Promise(r => { avgDone = () => r(true); avgLeft = AVG; }), wait(8000)])) throw new Error('no pictures');
+    tinyBg = tinyNow(); light = [1, 1, 1];
+    // A stage photo with a person in it would later hide parts of her body
+    if (ai && whoT > from) { end = 'היית בתמונה, אז הבמה לא נשמרה. הקנון עובד גם בלעדיה.'; jot('somebody stood in the empty stage'); }
+    else bgReady = true;
+    restart();
+  } catch (e) { avgLeft = 0; end = 'צילום הבמה לא הצליח. נסי שוב.'; jot('empty stage', e); }
   if (demo) demo.hidden = false;
-  $('bgBtn').disabled = false; capturing = false;
-  say('אפשר להיכנס', true); await wait(1500); if (!capturing) say('');
+  $('bgBtn').disabled = false; capturing = false; refresh();
+  say(end, true); await wait(end.length > 15 ? 4000 : 1500); if (!capturing && !stuck) say('');
 }
 function say(t, text = typeof t === 'string') { $('big').textContent = t; $('big').classList.toggle('text', text); }
 
 // Once a second, check that somebody is visible. After 10 seconds with nobody, explain what to do.
 let lost = false, empty = 0, lookFbo = null, lookTex = null;
 function lookForDancer() {
-  if (!canCut() || !S.cut || capturing || !frames.length) { empty = 0; lost = false; return; }
+  if (glLost || stuck || !canCut() || !S.cut || capturing || !frames.length) { empty = 0; lost = false; return; }
   const W = 64, H = 36, f = frames[frames.length - 1], px = new Uint8Array(W * H * 4);
   if (!lookFbo) { lookFbo = gl.createFramebuffer(); lookTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, lookTex);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, W, H); gl.bindFramebuffer(gl.FRAMEBUFFER, lookFbo);
@@ -742,7 +882,7 @@ function frameAt(t) {
   let a = 0, b = frames.length - 1;
   if (b < 0 || frames[0].t > t) return null;
   while (a < b) { const m = (a + b + 1) >> 1; if (frames[m].t <= t) a = m; else b = m - 1; }
-  return frames[a];
+  return t - frames[a].t > 1 ? null : frames[a]; // after a pause, no frozen copies from before it
 }
 // x, y: offset from centre in picture widths / heights; s: size; z: draw order (back to front)
 function place(i, n) {
@@ -753,7 +893,7 @@ function place(i, n) {
   return { x: Math.sin(a) * .5 * S.spread, y: -(1 - s) / 2 + (1 - depth) * .13, s, z: depth - i * 1e-4 };
 }
 function draw() {
-  requestAnimationFrame(draw);
+  requestAnimationFrame(draw); if (glLost) return;
   const d = Math.min(devicePixelRatio || 1, 2), W = Math.round(canvas.clientWidth * d), H = Math.round(canvas.clientHeight * d);
   if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
@@ -791,7 +931,30 @@ function draw() {
 
 /* ---------- Filming the canon ---------- */
 // Films what is on the wall, without the controls, into a video file that stays on this device.
-let tape = null, clickTap = null;
+let tape = null, clickTap = null, taping = false, filmURL = '';
+// Every few seconds the film is also kept on the device until the file is saved, so a crash or a closed page loses nothing
+function shelf(mode, run) {
+  return new Promise((ok, no) => { const o = indexedDB.open('canon-film', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('parts'); o.onerror = () => no(o.error);
+    o.onsuccess = () => { const db = o.result, t = db.transaction('parts', mode), q = run(t.objectStore('parts'));
+      t.oncomplete = () => { db.close(); ok(q.result); }; t.onabort = () => { db.close(); no(t.error); }; }; });
+}
+const filmKeys = id => IDBKeyRange.bound([id], [id, Infinity]);
+function saveFilm(parts, type, when) {
+  const d = new Date(when), two = n => String(n).padStart(2, '0'), a = document.createElement('a');
+  a.download = `קנון ${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}.${type.includes('mp4') ? 'mp4' : 'webm'}`;
+  if (filmURL) URL.revokeObjectURL(filmURL); // the last film stays available, in case the browser blocked the download
+  a.href = filmURL = URL.createObjectURL(new Blob(parts, { type: type.split(';')[0] })); document.body.append(a); a.click(); a.remove();
+  a.textContent = 'שמירה שוב'; a.style.color = '#ffb454'; return a;
+}
+async function findLostFilm() {
+  const keys = await shelf('readonly', s => s.getAllKeys()); if (!keys.length) return;
+  const id = keys[keys.length - 1][0], parts = await shelf('readonly', s => s.getAll(filmKeys(id)));
+  if (Date.now() - parts[parts.length - 1].at < 5000) { setTimeout(() => findLostFilm().catch(() => {}), 6000); return; } // still being filmed in another window
+  $('rescue').hidden = false;
+  $('rescue').onclick = async () => { saveFilm(parts.map(p => p.blob), parts[0].type, id); $('rescue').hidden = true; await shelf('readwrite', s => s.delete(filmKeys(id))); findLostFilm(); };
+}
+setTimeout(() => findLostFilm().catch(e => jot('film shelf', e)), 500);
 const clock = t => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
 function tapeFrame(fit) { // runs right after drawing, while the picture is still in the canvas
   const w = fit * tier.asp, c = tape.canvas, k = Math.min(c.width / w, c.height / fit), W = w * k, H = fit * k;
@@ -800,28 +963,31 @@ function tapeFrame(fit) { // runs right after drawing, while the picture is stil
 }
 async function toggleTape() {
   if (tape) { if (tape.rec.state !== 'inactive') tape.rec.stop(); return; }
-  if (!tier) return;
+  if (!tier || taping) return; taping = true; // a quick double press must not start two films
   try {
     const type = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1.4D0028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
     if (!type) throw new Error('no recorder');
     const short = PHONE ? 720 : 1080, even = v => Math.round(v / 2) * 2, c = document.createElement('canvas');
     c.width = even(tier.asp >= 1 ? short * tier.asp : short); c.height = even(tier.asp >= 1 ? short : short / tier.asp);
-    audio = audio || new AudioContext(); await audio.resume();
-    clickTap = clickTap || audio.createMediaStreamDestination();
+    audio = audio || new AudioContext(); await Promise.race([audio.resume(), wait(1500)]);
+    if (!clickTap) { // steady silence under the clicks: without any sound the recorder waits, and most of the film is lost
+      clickTap = audio.createMediaStreamDestination(); const hush = audio.createConstantSource(); hush.offset.value = 0; hush.connect(clickTap); hush.start(); }
     const s = new MediaStream([...c.captureStream(30).getVideoTracks(), ...clickTap.stream.getAudioTracks()]), parts = [];
-    const rec = new MediaRecorder(s, { mimeType: type, videoBitsPerSecond: PHONE ? 6e6 : 1e7 }), t0 = Date.now();
-    rec.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
+    const rec = new MediaRecorder(s, { mimeType: type, videoBitsPerSecond: PHONE ? 6e6 : 1e7, videoKeyFrameIntervalDuration: 2000 }), t0 = Date.now();
+    let kept = Promise.resolve();
+    rec.ondataavailable = e => { if (!e.data.size) return; const n = parts.push(e.data);
+      kept = kept.then(() => shelf('readwrite', s => s.put({ blob: e.data, type, at: Date.now() }, [t0, n]))).catch(err => jot('film shelf', err)); };
     rec.onstop = () => {
       clearInterval(tape.timer); tape = null; s.getVideoTracks().forEach(t => t.stop());
-      const d = new Date(), two = n => String(n).padStart(2, '0'), a = document.createElement('a');
-      a.download = `קנון ${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}.${type.includes('mp4') ? 'mp4' : 'webm'}`;
-      a.href = URL.createObjectURL(new Blob(parts, { type: type.split(';')[0] })); document.body.append(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 6e4);
-      refresh(); $('tapeNote').textContent = 'הסרטון נשמר בתיקיית ההורדות: ' + a.download; };
-    rec.onerror = e => { console.error(e); if (rec.state !== 'inactive') rec.stop(); };
+      refresh();
+      if (!parts.length) { jot('empty film'); $('tapeNote').textContent = 'הצילום יצא ריק. נסי שוב.'; return; }
+      const a = saveFilm(parts, type, t0); $('tapeNote').replaceChildren('הסרטון נשמר בתיקיית ההורדות: ' + a.download + ' ', a);
+      kept.then(() => shelf('readwrite', s => s.delete(filmKeys(t0)))).catch(err => jot('film shelf', err)); };
+    rec.onerror = e => { jot('filming', e.error || e); if (rec.state !== 'inactive') rec.stop(); };
     tape = { rec, canvas: c, x: c.getContext('2d'), timer: setInterval(() => { $('tape').textContent = 'סיום ושמירה ' + clock((Date.now() - t0) / 1000); }, 500) };
     rec.start(1000);
-  } catch (e) { console.error(e); tape = null; $('tapeNote').textContent = 'הצילום לא התחיל. נסי בדפדפן Chrome.'; return; }
+  } catch (e) { jot('filming', e); tape = null; $('tapeNote').textContent = 'הצילום לא התחיל. נסי בדפדפן Chrome.'; return; }
+  finally { taping = false; }
   refresh();
 }
 // Closing the page would lose a film that is still running
@@ -873,7 +1039,7 @@ function refresh() {
   save(); if (tier) pickTier(); showStatus();
 }
 function showStatus() {
-  if (tier) $('status').textContent = `האחרונה נכנסת אחרי ${total()} שניות. המצלמה: ${video.videoWidth}×${video.videoHeight}, ${fpsShown} תמונות בשנייה, השהיה ${Math.round(lag)} אלפיות. העותקים: גובה ${tier.h}.` + (ai ? ` זיהוי הגוף: ${Math.round(aiMs)} אלפיות.` : '');
+  if (tier) $('status').textContent = `האחרונה נכנסת אחרי ${total()} שניות. המצלמה: ${video.videoWidth}×${video.videoHeight}, ${fpsShown} תמונות בשנייה, השהיה ${Math.round(lag)} אלפיות. העותקים: גובה ${tier.h}.` + (ai ? ` זיהוי הגוף: ${Math.round(aiMs)} אלפיות.` : '') + (offline ? ' הדף שמור במכשיר ועובד גם בלי אינטרנט.' : '');
 }
 for (const k of ['count', 'delay', 'sens', 'spread', 'gain', 'vol', 'beats', 'trim']) $(k).oninput = e => { S[k] = +e.target.value; refresh(); };
 $('gain').addEventListener('input', () => { S.auto = false; refresh(); });
@@ -886,13 +1052,21 @@ $('metro').onclick = toggleMetro;
 $('beats').addEventListener('input', metroFromNow);
 $('delay').addEventListener('input', metroFromNow);
 $('form').onclick = e => { if (e.target.dataset.f) { S.form = e.target.dataset.f; roomW = 0; refresh(); } };
-$('cam').onchange = e => { if (e.target.value !== 'phone') openCamera(e.target.value).catch(fail); };
+$('cam').onchange = e => { if (e.target.value !== 'phone') openCamera(e.target.value).catch(err => { fail(err); if (err.name !== 'Closed') listCameras().catch(() => {}); }); };
 $('bgBtn').onclick = captureBackground;
 // iPhones have no full screen for pages, so there the controls simply step aside
-const full = () => document.fullscreenElement ? document.exitFullscreen()
-  : document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen() : document.body.classList.add('hide');
+const full = () => document.fullscreenElement ? document.exitFullscreen().catch(() => {})
+  : document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen().catch(() => document.body.classList.add('hide')) : document.body.classList.add('hide');
 canvas.onclick = () => { if (stream && PHONE) document.body.classList.toggle('hide'); };
 $('fullBtn').onclick = full;
+async function report() {
+  const { room: _, cam: __, ...mine } = S, x = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  const text = ['דוח תקלה, קנון תנועה', navigator.userAgent, x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : 'no graphics', $('status').textContent, JSON.stringify(mine), ...LOG].join('\n');
+  try { await navigator.clipboard.writeText(text); } catch {
+    const a = document.createElement('textarea'); a.value = text; document.body.append(a); a.select(); document.execCommand('copy'); a.remove(); }
+  for (const id of ['report', 'report2']) { $(id).textContent = 'הדוח הועתק. אפשר להדביק אותו בצ\'אט.'; setTimeout(() => { $(id).textContent = 'העתקת דוח תקלה'; }, 4000); }
+}
+$('report').onclick = $('report2').onclick = report;
 document.onfullscreenchange = () => { const on = !!document.fullscreenElement;
   document.body.classList.toggle('full', on); document.body.classList.toggle('hide', on); };
 const step = (k, d) => { const el = $(k); S[k] = Math.min(+el.max, Math.max(+el.min, S[k] + d)); refresh(); flash(k); if (k === 'delay') metroFromNow(); };
@@ -901,12 +1075,13 @@ function flash(k) { if (capturing || !document.body.classList.contains('hide')) 
   say(k === 'count' ? S.count + ' רקדניות' : S.delay + ' שניות', true);
   clearTimeout(flashT); flashT = setTimeout(() => { if (!capturing) say(''); }, 900); }
 addEventListener('keydown', e => {
-  if (!stream || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (!running || e.ctrlKey || e.altKey || e.metaKey) return;
   const act = { ArrowUp: () => step('count', 1), ArrowDown: () => step('count', -1),
     ArrowRight: () => step('delay', .25), ArrowLeft: () => step('delay', -.25),
     KeyB: captureBackground, KeyM: flip, KeyT: toggleMetro, KeyR: toggleTape, Space: () => { restart(); metroFromNow(); }, KeyF: full, KeyH: () => document.body.classList.toggle('hide') }[e.code];
   if (!act) return;
-  e.preventDefault(); if (document.activeElement) document.activeElement.blur(); act();
+  e.preventDefault(); if (e.repeat && !e.code.startsWith('Arrow')) return; // a key held down counts once
+  if (document.activeElement) document.activeElement.blur(); act();
 });
 
 /* ---------- Demo dancer ---------- */
@@ -930,36 +1105,48 @@ async function startDemo() {
 }
 function fail(e) {
   if (e.name === 'Closed') return;
-  console.error(e);
+  jot('could not open', e);
   const m = { NotAllowedError: 'הדפדפן לא קיבל אישור למצלמה. לחצי שוב ואשרי את המצלמה.',
     NotFoundError: 'לא נמצאה מצלמה. חברי מצלמה ונסי שוב.',
-    NotReadableError: 'המצלמה תפוסה. סגרי תוכנות אחרות שמשתמשות בה ונסי שוב.' }[e.name] || 'ההפעלה לא הצליחה: ' + e.message;
-  if ($('start').hidden) say(m); else $('err').textContent = m;
+    NoAccess: 'הדפדפן הזה לא נותן גישה למצלמה. פתחי את הדף ב-Chrome או ב-Safari.',
+    NoPicture: 'המצלמה נפתחה אבל לא שולחת תמונה. נתקי וחברי אותה, או סגרי תוכנות אחרות שמשתמשות בה, ונסי שוב.',
+    AbortError: 'המצלמה לא נפתחה. נתקי וחברי אותה ונסי שוב.',
+    NotReadableError: 'המצלמה תפוסה. סגרי תוכנות אחרות שמשתמשות בה ונסי שוב.' }[e.name] || (/[א-ת]/.test(e.message) ? e.message : 'ההפעלה לא הצליחה. רענני את הדף ונסי שוב.');
+  if ($('start').hidden) say(m); else { $('err').textContent = m; $('report2').hidden = false; }
 }
+let busy = false, running = false;
 async function begin(open) {
+  if (busy || running) return; busy = true; // a double click must not start everything twice
   $('err').textContent = '';
   try {
     if (!gl) throw new Error('צריך דפדפן Chrome או Edge עם האצת חומרה.');
     if (!storeP) initGL();
     await open();
-    $('start').hidden = true; $('panel').hidden = false; refresh();
-    video.requestVideoFrameCallback(onFrame); requestAnimationFrame(draw);
-    const awake = () => navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {});
-    awake(); document.addEventListener('visibilitychange', () => { if (!document.hidden) awake(); });
+    running = true; $('start').hidden = true; $('panel').hidden = false; refresh();
+    nextPicture(); requestAnimationFrame(draw);
+    stayAwake(); document.addEventListener('visibilitychange', () => { if (!document.hidden) stayAwake(); });
     if (demo) captureBackground(); else loadAI();
-  } catch (e) { fail(e); }
+  } catch (e) { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } hangUp(); fail(e); } finally { busy = false; }
 }
 $('go').onclick = () => begin(() => openCamera(S.cam));
 $('demo').onclick = () => begin(startDemo);
 $('viaPhone').onclick = () => begin(pairPhone);
 $('asPhone').onclick = () => phoneScreen('');
 { const code = /^#cam=([a-z0-9]{6})$/i.exec(location.hash); if (code) phoneScreen(code[1]); }
-canvas.addEventListener('webglcontextlost', () => say('כרטיס המסך נעצר. רענני את הדף.'));
+// The graphics card can stop for a moment (sleep, driver update). Build everything again instead of going black.
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); glLost = true; jot('graphics card stopped'); say('כרטיס המסך נעצר. מפעילה אותו מחדש.');
+  setTimeout(() => { if (glLost) say('כרטיס המסך לא חזר. רענני את הדף.'); }, 8000); });
+canvas.addEventListener('webglcontextrestored', () => {
+  bgTex = roomTex = roomFbo = lookFbo = lookTex = live = tier = null; roomW = 0; blocks = []; free = []; frames = []; bgReady = false; whoPx = null; whoOn = false; avgLeft = 0;
+  try { initGL(); glLost = false; if (video.videoWidth) { pickTier(); initBackground(video.videoWidth, video.videoHeight); } jot('graphics card is back'); say(''); }
+  catch (e) { jot('graphics card', e); say('כרטיס המסך לא חזר. רענני את הדף.'); return; }
+  if (ai) { try { ai.close(); } catch {} ai = null; loadAI(); }
+  if (running) refresh(); });
 // On the web: keep a copy on the device, so the page also opens with no internet
 if (location.protocol.startsWith('http') && 'serviceWorker' in navigator) {
   document.head.append(Object.assign(document.createElement('link'), { rel: 'manifest', href: 'manifest.webmanifest' }),
     Object.assign(document.createElement('link'), { rel: 'apple-touch-icon', href: 'icon.png' }));
-  navigator.serviceWorker.register('sw.js').catch(console.error);
+  navigator.serviceWorker.register('sw.js').catch(e => jot('offline copy', e));
 }
 </script>
 </body>
