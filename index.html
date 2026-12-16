@@ -133,6 +133,7 @@
   <p>או פתחי בטלפון את דף הקנון, לחצי "המכשיר הזה הוא המצלמה" והקלידי:</p>
   <div id="pairCode"></div>
   <p id="pairState" role="status"></p>
+  <p>אין Wi-Fi משותף? הפעילי בטלפון נקודה חמה, וחברי אליה את המחשב.</p>
   <button id="pairClose">סגירה</button>
 </div>
 
@@ -473,7 +474,7 @@ async function call() {
   await me.setLocalDescription(await me.createOffer()); if (me !== cam.pc) return;
   cam.meet.send('OFFER', host, note(n, { sdp: me.localDescription.toJSON(), metadata: { keep: cam.keep } }));
   cam.retry = setTimeout(() => { if (me === cam.pc && me.connectionState !== 'connected') {
-    tell(me.remoteDescription ? 'המחשב נמצא, אבל החיבור נחסם. חברי את שני המכשירים לאותו Wi-Fi.' : 'לא מוצאת את המחשב. ודאי שמסך החיבור פתוח שם.'); call(); } }, 9000);
+    tell(me.remoteDescription ? 'המחשב נמצא, אבל החיבור נחסם. הפעילי בטלפון נקודה חמה וחברי אליה את המחשב.' : 'לא מוצאת את המחשב. ודאי שמסך החיבור פתוח שם.'); call(); } }, 9000);
 }
 async function heard(sdp) {
   const me = cam.pc; if (me.signalingState !== 'have-local-offer') return;
