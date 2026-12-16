@@ -37,6 +37,7 @@
   #big { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; text-align: center;
     font-size: min(16vw, 190px); font-weight: 600; text-shadow: 0 0 30px #000; }
   #big.text { font-size: min(7vw, 64px); }
+  #redDot { position: fixed; top: 18px; left: 18px; width: 18px; height: 18px; border-radius: 50%; background: #e5342b; z-index: 4; }
   #hint { position: fixed; bottom: 24px; left: 24px; max-width: calc(100% - 370px); padding: 14px 20px; border-radius: 10px;
     background: rgba(22, 20, 24, .88); font-size: 22px; line-height: 1.5; }
   #big:empty { display: none; }
@@ -61,12 +62,15 @@
   }
   @media (pointer: coarse) { .keys { display: none; } input[type=range] { height: 40px; } }
   [hidden] { display: none !important; }
+  /* The picture stands beside the controls, so nobody dances behind them */
+  @media (min-width: 761px) and (pointer: fine) { body:not(.hide):has(#panel:not([hidden])) canvas#out { right: auto; width: calc(100% - 320px); } }
 </style>
 </head>
 <body>
 <canvas id="out"></canvas>
 <div id="big" aria-live="polite"></div>
 <div id="hint" hidden></div>
+<div id="redDot" hidden aria-hidden="true"></div>
 
 <aside id="panel" hidden>
   <h1>קנון תנועה</h1>
@@ -93,8 +97,10 @@
     <div style="margin-top:12px"><label for="gain">בהירות</label>
       <input id="gain" type="range" min="1" max="8" step="0.1">
       <label class="check"><input id="auto" type="checkbox"> בהירות אוטומטית</label></div>
-    <label class="check" style="margin-top:12px"><input id="cut" type="checkbox"> להראות רק את הגוף שלי</label>
   </div>
+  <div><div class="label">מה רואים מאחור</div>
+    <div class="seg" id="look"><button data-v="">רקע שחור</button><button data-v="1">החדר</button></div>
+    <p class="note" id="lookNote"></p></div>
   <div><div class="label">סידור על הקיר</div>
     <div class="seg" id="form">
       <button data-f="same">בעקבותיי</button><button data-f="row">שורה</button><button data-f="circle">מעגל</button>
@@ -104,12 +110,14 @@
       <input id="spread" type="range" min="0.2" max="1.4" step="0.05"></div>
   </div>
   <div><label for="cam">מצלמה</label><select id="cam"></select><button id="pairBtn" style="margin-top:8px">חיבור טלפון כמצלמה</button><p class="note" id="camNote" role="status"></p></div>
+  <div><button id="tape" class="toggle">צילום הקנון</button><p class="note" id="tapeNote" role="status"></p></div>
   <button id="fullBtn">מסך מלא</button>
   <dl class="keys">
     <dt>↑ ↓</dt><dd>יותר או פחות רקדניות</dd>
     <dt>→ ←</dt><dd>עיכוב ארוך או קצר יותר</dd>
     <dt>M</dt><dd>היפוך ימין ושמאל</dd>
     <dt>T</dt><dd>מטרונום</dd>
+    <dt>R</dt><dd>להתחיל או לסיים צילום</dd>
     <dt>B</dt><dd>צילום במה ריקה</dd>
     <dt>רווח</dt><dd>להתחיל מחדש</dd>
     <dt>H</dt><dd>להסתיר או להציג את הלוח</dd>
@@ -150,15 +158,17 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const S = Object.assign({ count: 4, delay: 2, sens: 0.06, gain: 1.2, auto: true, beats: 4, vol: 0.6, trim: 0, room: '', cut: true, form: 'same', spread: 0.9, mirror: true, cam: '' },
+const S = Object.assign({ count: 4, delay: 2, sens: 0.06, gain: 1.2, auto: true, beats: 4, vol: 0.6, trim: 0, room: '', cut: true, back: false, form: 'same', spread: 0.9, mirror: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.getItem('canon2') || '{}'); } catch { return {}; } })());
 if (!S.v) { S.v = 2; S.sens = 0.06; } // the meaning of this setting changed, so start it afresh
+if (!S.cut) S.back = true; // "only my body" used to be a switch; switched off now means: with the room
+S.cut = true;
 const save = () => { try { localStorage.setItem('canon2', JSON.stringify(S)); } catch {} };
 
 /* ---------- WebGL ---------- */
 const canvas = $('out');
 const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
-let camTex, bgTex, bgFbo, fbo, storeP, avgP, drawP;
+let camTex, bgTex, bgFbo, fbo, storeP, avgP, drawP, picP, roomP, roomTex, roomFbo, roomW = 0, roomH = 0;
 const CHUNK = 32;            // frames per texture block
 let tier = null, frames = [], free = [], blocks = [], bgReady = false;
 
@@ -204,6 +214,15 @@ const FS_DRAW = `#version 300 es
 precision highp float; precision highp sampler2DArray; in vec2 uv; out vec4 o;
 uniform sampler2DArray f; uniform float layer, gain; void main(){ o=texture(f,vec3(uv,layer)); if(o.a>.004){ vec3 c=min(o.rgb/o.a,vec3(1)); o.rgb=(1.-pow(1.-c,vec3(gain)))*o.a; } }`;
 
+const FS_PIC = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D pic; uniform float gain;
+void main(){ o=vec4(1.-pow(1.-min(texture(pic,uv).rgb,vec3(1)),vec3(gain)),1); }`;
+// The room without the dancer, learned little by little from wherever she is not standing
+const FS_ROOM = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D cam, who; uniform vec4 box; uniform float rate, asp;
+float body(vec2 p){ vec2 q=(p-box.xy)/box.zw; return all(greaterThan(q,vec2(0)))&&all(lessThan(q,vec2(1)))?texture(who,q).r:0.; }
+void main(){ float m=body(uv); for(int i=0;i<12;i++){ float t=float(i)*.5236, q=i%2==0?.025:.05; m=max(m,body(uv+vec2(cos(t)/asp,sin(t))*q)); }
+  o=vec4(texture(cam,uv).rgb, rate>=1.?1.:rate*(1.-smoothstep(.1,.4,m))); }`;
 function program(vs, fs) {
   const p = gl.createProgram();
   for (const [t, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -225,7 +244,7 @@ function params(target) {
 }
 function initGL() {
   gl.getExtension('EXT_color_buffer_float'); gl.getExtension('EXT_color_buffer_half_float');
-  storeP = program(VS_FULL, FS_STORE); avgP = program(VS_FULL, FS_COPY); drawP = program(VS_DRAW, FS_DRAW);
+  storeP = program(VS_FULL, FS_STORE); avgP = program(VS_FULL, FS_COPY); drawP = program(VS_DRAW, FS_DRAW); picP = program(VS_DRAW, FS_PIC); roomP = program(VS_FULL, FS_ROOM);
   camTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, camTex); params(gl.TEXTURE_2D);
   whoTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, whoTex); params(gl.TEXTURE_2D);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4));
@@ -361,11 +380,28 @@ async function useStream(s, keep) {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = s; video.srcObject = s; await video.play();
   s.getVideoTracks()[0].onended = () => say('המצלמה התנתקה');
-  lag = 0; say(''); zoom = null;
+  lag = 0; say(''); zoom = null; roomW = 0;
   if (!(keep && bgReady && tier && Math.abs(video.videoWidth / video.videoHeight - tier.asp) < .01)) {
     tier = null; bgReady = false; light = [1, 1, 1]; seenH = video.videoHeight; pickTier(); initBackground(video.videoWidth, video.videoHeight);
   }
   autoExposure(); refresh();
+}
+function boxFor(u) { const W = video.videoWidth, H = video.videoHeight, b = whoBox; gl.uniform4f(u, b.x / W, 1 - (b.y + b.s) / H, b.s / W, b.s / H); }
+function learnRoom() {
+  if (!S.back || S.form === 'same' || capturing) return;
+  let rate = whoOn ? .08 : .02;
+  if (roomW !== tier.w || roomH !== tier.h) {
+    if (roomTex) gl.deleteTexture(roomTex);
+    roomTex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, roomTex);
+    roomW = tier.w; roomH = tier.h; gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, roomW, roomH); params(gl.TEXTURE_2D);
+    roomFbo = roomFbo || gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, roomFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, roomTex, 0); rate = 1;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, roomFbo); gl.viewport(0, 0, roomW, roomH); gl.useProgram(roomP.p);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, whoTex); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.uniform1i(roomP.u.cam, 0); gl.uniform1i(roomP.u.who, 2); gl.uniform1f(roomP.u.rate, rate); gl.uniform1f(roomP.u.asp, tier.asp); boxFor(roomP.u.box);
+  gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.disable(gl.BLEND); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 }
 function storeInto(slot, w, h) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -375,7 +411,7 @@ function storeInto(slot, w, h) {
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bgTex);
   gl.uniform1i(storeP.u.cam, 0); gl.uniform1i(storeP.u.bg, 1); gl.uniform1i(storeP.u.cut, S.cut && canCut() ? 1 : 0);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, whoTex); gl.uniform1i(storeP.u.who, 2);
-  { const W = video.videoWidth, H = video.videoHeight, b = whoBox; gl.uniform4f(storeP.u.box, b.x / W, 1 - (b.y + b.s) / H, b.s / W, b.s / H); }
+  boxFor(storeP.u.box);
   gl.uniform1i(storeP.u.person, ai && (whoOn || !bgReady) ? 1 : 0); gl.uniform1i(storeP.u.staged, bgReady ? 1 : 0);
   gl.uniform3fv(storeP.u.light, light);
   gl.uniform1f(storeP.u.th, S.sens); gl.uniform2f(storeP.u.px, 1 / w, 1 / h);
@@ -419,6 +455,7 @@ function onFrame(_, meta) {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, live.tex);
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, live.w, live.h, 1); params(gl.TEXTURE_2D_ARRAY);
   }
+  learnRoom();
   const slot = getSlot();
   storeInto(slot, tier.w, tier.h);
   if (tier.h < live.h) storeInto(live, live.w, live.h);
@@ -733,7 +770,13 @@ function draw() {
   }
   list.sort((a, b) => a.z - b.z);
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  gl.blendEquation(S.cut ? gl.FUNC_ADD : gl.MAX);
+  gl.blendEquation(gl.FUNC_ADD);
+  if (S.back && canCut() && !capturing) {
+    // Following her path: the camera picture itself. Other arrangements: the empty room, with everyone placed in it
+    gl.useProgram(picP.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, S.form !== 'same' && roomW ? roomTex : camTex);
+    gl.uniform1i(picP.u.pic, 0); gl.uniform1f(picP.u.gain, S.gain); gl.uniform1i(picP.u.mir, S.mirror ? 1 : 0);
+    gl.uniform4f(picP.u.r, -w, -h, w * 2, h * 2); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
   gl.useProgram(drawP.p); gl.activeTexture(gl.TEXTURE0);
   gl.uniform1i(drawP.u.f, 0); gl.uniform1f(drawP.u.gain, S.gain); gl.uniform1i(drawP.u.mir, S.mirror ? 1 : 0);
   for (const c of list) {
@@ -743,7 +786,46 @@ function draw() {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
   gl.disable(gl.BLEND);
+  if (tape) tapeFrame(fit);
 }
+
+/* ---------- Filming the canon ---------- */
+// Films what is on the wall, without the controls, into a video file that stays on this device.
+let tape = null, clickTap = null;
+const clock = t => Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0');
+function tapeFrame(fit) { // runs right after drawing, while the picture is still in the canvas
+  const w = fit * tier.asp, c = tape.canvas, k = Math.min(c.width / w, c.height / fit), W = w * k, H = fit * k;
+  if (W < c.width - 2 || H < c.height - 2) { tape.x.fillStyle = '#000'; tape.x.fillRect(0, 0, c.width, c.height); }
+  tape.x.drawImage(canvas, (canvas.width - w) / 2, (canvas.height - fit) / 2, w, fit, (c.width - W) / 2, (c.height - H) / 2, W, H);
+}
+async function toggleTape() {
+  if (tape) { if (tape.rec.state !== 'inactive') tape.rec.stop(); return; }
+  if (!tier) return;
+  try {
+    const type = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1.4D0028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+    if (!type) throw new Error('no recorder');
+    const short = PHONE ? 720 : 1080, even = v => Math.round(v / 2) * 2, c = document.createElement('canvas');
+    c.width = even(tier.asp >= 1 ? short * tier.asp : short); c.height = even(tier.asp >= 1 ? short : short / tier.asp);
+    audio = audio || new AudioContext(); await audio.resume();
+    clickTap = clickTap || audio.createMediaStreamDestination();
+    const s = new MediaStream([...c.captureStream(30).getVideoTracks(), ...clickTap.stream.getAudioTracks()]), parts = [];
+    const rec = new MediaRecorder(s, { mimeType: type, videoBitsPerSecond: PHONE ? 6e6 : 1e7 }), t0 = Date.now();
+    rec.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
+    rec.onstop = () => {
+      clearInterval(tape.timer); tape = null; s.getVideoTracks().forEach(t => t.stop());
+      const d = new Date(), two = n => String(n).padStart(2, '0'), a = document.createElement('a');
+      a.download = `קנון ${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}.${type.includes('mp4') ? 'mp4' : 'webm'}`;
+      a.href = URL.createObjectURL(new Blob(parts, { type: type.split(';')[0] })); document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 6e4);
+      refresh(); $('tapeNote').textContent = 'הסרטון נשמר בתיקיית ההורדות: ' + a.download; };
+    rec.onerror = e => { console.error(e); if (rec.state !== 'inactive') rec.stop(); };
+    tape = { rec, canvas: c, x: c.getContext('2d'), timer: setInterval(() => { $('tape').textContent = 'סיום ושמירה ' + clock((Date.now() - t0) / 1000); }, 500) };
+    rec.start(1000);
+  } catch (e) { console.error(e); tape = null; $('tapeNote').textContent = 'הצילום לא התחיל. נסי בדפדפן Chrome.'; return; }
+  refresh();
+}
+// Closing the page would lose a film that is still running
+addEventListener('beforeunload', e => { if (tape) e.preventDefault(); });
 
 /* ---------- Metronome ---------- */
 // Clicks are booked ahead on the sound card's own clock, so a busy picture cannot make them uneven.
@@ -755,7 +837,7 @@ function bookClicks() {
     const first = beatN % S.beats === 0, o = audio.createOscillator(), g = audio.createGain();
     o.frequency.value = first ? 1500 : 900;
     g.gain.setValueAtTime(S.vol * (first ? 1 : .55), t); g.gain.exponentialRampToValueAtTime(.0005, t + .06);
-    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .07);
+    o.connect(g).connect(audio.destination); if (clickTap) g.connect(clickTap); o.start(t); o.stop(t + .07);
   }
 }
 async function toggleMetro() {
@@ -773,7 +855,13 @@ function refresh() {
   const bpm = Math.round(60 * S.beats / S.delay * 10) / 10;
   $('metroNote').textContent = `${S.beats === 1 ? 'פעימה אחת' : S.beats + ' פעימות'}, ואז הרקדנית הבאה נכנסת. הקצב: ${bpm} בדקה.` + (bpm > 300 ? ' זה מהיר מאוד, כדאי לבחור פחות פעימות.' : '');
   document.querySelectorAll('#form button').forEach(b => b.setAttribute('aria-pressed', b.dataset.f === S.form));
-  $('spreadBox').hidden = S.form === 'same'; $('sensBox').hidden = !bgReady || !S.cut; $('cut').checked = S.cut; $('auto').checked = S.auto;
+  $('spreadBox').hidden = S.form === 'same'; $('sensBox').hidden = !bgReady; $('auto').checked = S.auto;
+  document.querySelectorAll('#look button').forEach(b => b.setAttribute('aria-pressed', !!b.dataset.v === S.back));
+  $('lookNote').textContent = !S.back ? 'רואים רק את הרקדניות.' : S.form === 'same' ? 'רואים את החדר, אותך, ואת העותקים בתוכו.'
+    : 'החדר נלמד תוך כדי תנועה. אם נשאר בו צל שלך, זוזי קצת והוא ייעלם.';
+  $('tape').setAttribute('aria-pressed', !!tape); $('redDot').hidden = !tape;
+  if (!tape) { $('tape').textContent = 'צילום הקנון'; $('tapeNote').textContent = 'מצלם את מה שמוקרן, בלי הלוח. הסאונד: המטרונום בלבד.'; }
+  else $('tapeNote').textContent = 'מצלמת עכשיו. הנקודה האדומה לא מופיעה בסרטון.';
   $('hint').hidden = !stream || !!demo || !S.cut || capturing || (canCut() && !lost) || (aiLoad && !ai && !!$('big').textContent);
   $('hint').innerText = ai ? 'לא רואה אף אחד בתמונה.\nעמדי כך שהמצלמה תראה את כל הגוף.' : bgReady ? 'הקנון לא מזהה אף אחד בתמונה.\nאם את מול המצלמה: הנמיכי את "ניקוי שאריות רקע", או לחצי שוב "צילום במה ריקה" וצאי מהתמונה.'
     : 'עכשיו רואים רק את המצלמה.\nכדי להתחיל את הקנון: לחצי "צילום במה ריקה" וצאי מהתמונה ל-10 שניות.';
@@ -790,13 +878,14 @@ function showStatus() {
 for (const k of ['count', 'delay', 'sens', 'spread', 'gain', 'vol', 'beats', 'trim']) $(k).oninput = e => { S[k] = +e.target.value; refresh(); };
 $('gain').addEventListener('input', () => { S.auto = false; refresh(); });
 $('auto').onchange = e => { S.auto = e.target.checked; refresh(); };
-$('cut').onchange = e => { S.cut = e.target.checked; restart(); refresh(); };
+$('look').onclick = e => { if (e.target.dataset.v !== undefined) { S.back = !!e.target.dataset.v; roomW = 0; refresh(); } };
+$('tape').onclick = toggleTape;
 const flip = () => { S.mirror = !S.mirror; refresh(); };
 $('mirror').onclick = flip;
 $('metro').onclick = toggleMetro;
 $('beats').addEventListener('input', metroFromNow);
 $('delay').addEventListener('input', metroFromNow);
-$('form').onclick = e => { if (e.target.dataset.f) { S.form = e.target.dataset.f; refresh(); } };
+$('form').onclick = e => { if (e.target.dataset.f) { S.form = e.target.dataset.f; roomW = 0; refresh(); } };
 $('cam').onchange = e => { if (e.target.value !== 'phone') openCamera(e.target.value).catch(fail); };
 $('bgBtn').onclick = captureBackground;
 // iPhones have no full screen for pages, so there the controls simply step aside
@@ -815,7 +904,7 @@ addEventListener('keydown', e => {
   if (!stream || e.ctrlKey || e.altKey || e.metaKey) return;
   const act = { ArrowUp: () => step('count', 1), ArrowDown: () => step('count', -1),
     ArrowRight: () => step('delay', .25), ArrowLeft: () => step('delay', -.25),
-    KeyB: captureBackground, KeyM: flip, KeyT: toggleMetro, Space: () => { restart(); metroFromNow(); }, KeyF: full, KeyH: () => document.body.classList.toggle('hide') }[e.code];
+    KeyB: captureBackground, KeyM: flip, KeyT: toggleMetro, KeyR: toggleTape, Space: () => { restart(); metroFromNow(); }, KeyF: full, KeyH: () => document.body.classList.toggle('hide') }[e.code];
   if (!act) return;
   e.preventDefault(); if (document.activeElement) document.activeElement.blur(); act();
 });
