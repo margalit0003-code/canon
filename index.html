@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- The page may talk only to its own site and to the phone-pairing server. This also stops the usage reports of the body-detection component. -->
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data: wss://0.peerjs.com">
 <title>קנון תנועה</title>
 <style>
   * { box-sizing: border-box; }
@@ -166,24 +168,32 @@ out vec2 uv; void main(){ vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1); uv=p; gl_Po
 // version of the same colour (shadow, projector spill) still counts as background.
 const FS_STORE = `#version 300 es
 precision highp float; in vec2 uv; out vec4 o;
-uniform sampler2D cam, bg; uniform vec3 light; uniform bool cut; uniform float th; uniform vec2 px;
+uniform sampler2D cam, bg, who; uniform vec3 light; uniform bool cut, person, staged; uniform vec4 box; uniform float th; uniform vec2 px;
 // The allowed difference shrinks with the light, or in a dim room the dancer would pass for background.
 // How far the colour is from the empty stage, in units of what still counts as background
 float far(vec3 c, vec3 b, float low){ vec3 g=vec3(.3,.59,.11);
   float k=clamp(dot(c,b)/max(dot(b,b),1e-4),.65,1.15), lit=max(dot(c,g),dot(b,g));
   return length(c-b*k)/max(th*clamp(lit/.4,.2,1.),low); }
+// The outline covers only the part of the picture the detector zoomed into
+float body(vec2 p){ vec2 q=(p-box.xy)/box.zw; return all(greaterThan(q,vec2(0)))&&all(lessThan(q,vec2(1)))?texture(who,q).r:0.; }
 vec3 stage(vec2 p){ return min(texture(bg,p).rgb*light,vec3(1)); }
 float diff(vec2 p){ vec3 c=vec3(0),b=vec3(0); // averaging neighbours first cancels the camera's grain
   for(int i=0;i<4;i++){ vec2 q=p+(vec2(i&1,i>>1)-.5)*px*3.; c+=texture(cam,q).rgb; b+=stage(q); }
   return far(c/4.,b/4.,.026); }
 void main(){ vec3 c=texture(cam,uv).rgb; if(!cut){ o=vec4(c,1); return; }
+  // The body as the person detector sees it, whole even where the clothes match the wall
+  float m=0., by=1.;
+  if(person){ m=smoothstep(.3,.7,body(uv)); by=m;
+    for(int i=0;i<12;i++){ float t=float(i)*.5236, q=i%2==0?.035:.07; by=max(by,body(uv+vec2(cos(t)*px.x/px.y,sin(t))*q)); } }
+  if(!staged||by<.2){ o=vec4(c*m,m); return; }
+  // Next to that body, the empty stage adds fine detail such as fingers and fast hands
   vec3 cs=c*2., bs=stage(uv)*2.; float n=2.;
   for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) if(x!=0||y!=0){ vec2 q=uv+vec2(x,y)*px*2.; cs+=texture(cam,q).rgb; bs+=stage(q); n+=1.; }
   float a=smoothstep(.75,1.35,far(cs/n,bs/n,.02));
   if(a<.99) for(int k=0;k<4;k++){ vec2 v=k==0?vec2(1,0):k==1?vec2(0,1):k==2?vec2(.7,.7):vec2(.7,-.7);
     for(float q=.005;q<.012;q*=2.){ vec2 e=v*q*vec2(px.x/px.y,1);
       a=max(a,smoothstep(.9,1.5,min(diff(uv+e),diff(uv-e)))); } }
-  o=vec4(c*a,a); }`;
+  a=max(a*smoothstep(.2,.6,by),m); o=vec4(c*a,a); }`;
 const FS_COPY = `#version 300 es
 precision highp float; in vec2 uv; out vec4 o; uniform sampler2D cam; uniform float w;
 void main(){ o=vec4(texture(cam,uv).rgb*w,w); }`;
@@ -217,6 +227,8 @@ function initGL() {
   gl.getExtension('EXT_color_buffer_float'); gl.getExtension('EXT_color_buffer_half_float');
   storeP = program(VS_FULL, FS_STORE); avgP = program(VS_FULL, FS_COPY); drawP = program(VS_DRAW, FS_DRAW);
   camTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, camTex); params(gl.TEXTURE_2D);
+  whoTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, whoTex); params(gl.TEXTURE_2D);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4));
   fbo = gl.createFramebuffer(); bgFbo = gl.createFramebuffer();
   gl.bindVertexArray(gl.createVertexArray());
 }
@@ -256,6 +268,69 @@ function getSlot() {
   return free.pop();
 }
 
+/* ---------- Finding the body ---------- */
+// Google's MediaPipe finds the person in every picture, here on this device. Without it (a page opened
+// from a file, or a browser that cannot run it) the comparison with the empty stage does the work alone.
+let ai = null, aiLoad = null, whoTex = null, whoOn = false, whoT = 0, whoPx = null, whoBox = { x: 0, y: 0, s: 1 }, zoom = null, missed = 0, tries = 0, moves = 0, aiMs = 0, aiBad = 0;
+const ZOOM = 448, small = document.createElement('canvas'), sx = small.getContext('2d'); small.width = small.height = ZOOM;
+const canCut = () => !!ai || bgReady;
+function loadAI() {
+  return aiLoad = aiLoad || (async () => {
+    if (!location.protocol.startsWith('http')) return;
+    try {
+      say('טוענת זיהוי גוף', true);
+      const { PoseLandmarker } = await import('./ai/vision_bundle.mjs');
+      const files = { wasmLoaderPath: 'ai/vision_wasm_internal.js', wasmBinaryPath: 'ai/vision_wasm_internal.wasm' };
+      const make = delegate => PoseLandmarker.createFromOptions(files, { runningMode: 'VIDEO', numPoses: 1, outputSegmentationMasks: true,
+        baseOptions: { modelAssetPath: PHONE ? 'ai/pose_lite.task' : 'ai/pose_full.task', delegate } });
+      ai = await make('GPU').catch(() => make('CPU')); restart();
+    } catch (e) { console.warn('body detection is off', e); }
+    say(''); refresh();
+  })();
+}
+// The detector sees a tiny square, so a dancer far from the camera gets lost in the whole picture.
+// While nobody is found, look through closer and closer squares. Once found, stay zoomed on the dancer.
+function searchSquares() {
+  const W = video.videoWidth, H = video.videoHeight, L = Math.max(W, H), M = Math.min(W, H), out = [{ x: (W - L) / 2, y: (H - L) / 2, s: L }];
+  for (const f of [0, .5, 1]) out.push({ x: (W - M) * f, y: (H - M) * f, s: M });
+  for (const y of [1, .45]) for (const x of [.5, .25, .75, 0, 1]) out.push({ x: (W - M * .55) * x, y: (H - M * .55) * y, s: M * .55 });
+  return out;
+}
+function findBody() {
+  if (!ai || !S.cut) return;
+  const now = performance.now(), W = video.videoWidth, H = video.videoHeight;
+  if (!zoom || missed > 3) { const q = searchSquares(); zoom = q[tries++ % q.length]; missed = missed > 3 ? 2 : 0; }
+  sx.fillStyle = '#000'; sx.fillRect(0, 0, ZOOM, ZOOM); const k = ZOOM / zoom.s;
+  sx.drawImage(video, -zoom.x * k, -zoom.y * k, W * k, H * k);
+  try {
+    const res = ai.detectForVideo(small, now); // the callback form hands over empty outlines
+    const m = res.segmentationMasks && res.segmentationMasks[0];
+    let found = false;
+    if (m) {
+      const px = m.getAsUint8Array(); let x0 = ZOOM, y0 = ZOOM, x1 = 0, y1 = 0, n = 0;
+      for (let y = 0; y < ZOOM; y += 4) for (let x = 0; x < ZOOM; x += 4) if (px[y * ZOOM + x] > 128) {
+        n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      if (n > 12) {
+        found = true; whoPx = px; whoBox = zoom; whoT = now; missed = 0; tries = 0;
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, whoTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, ZOOM, ZOOM, 0, gl.RED, gl.UNSIGNED_BYTE, px); gl.activeTexture(gl.TEXTURE0);
+        // Move the square when she nears its edge, or when she is small inside it
+        const z = zoom, cx = z.x + (x0 + x1) / 2 / k, cy = z.y + (y0 + y1) / 2 / k, e = ZOOM * .06;
+        const s = Math.min(Math.max(W, H), Math.max(Math.min(W, H) * .3, Math.max(x1 - x0, y1 - y0) / k * 2));
+        if (z.s > s * 1.7 || (x0 < e && z.x > 0) || (y0 < e && z.y > 0) || (x1 > ZOOM - e && z.x + z.s < W) || (y1 > ZOOM - e && z.y + z.s < H)) {
+          zoom = { x: cx - s / 2, y: cy - s / 2, s }; moves++; }
+      }
+    }
+    if (!found) missed++;
+    res.close(); aiBad = 0;
+  } catch (e) { if (++aiBad > 20) { console.warn('body detection stopped', e); ai = null; whoOn = false; refresh(); } }
+  // A single missed picture should not make her blink, so the last outline holds for a moment
+  const on = now - whoT < 300;
+  if (whoOn && !on) { whoPx = null; gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, whoTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4)); gl.activeTexture(gl.TEXTURE0); }
+  whoOn = on; aiMs += (performance.now() - now - aiMs) * .05;
+}
+
 /* ---------- Camera ---------- */
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
 let capturing = false, stream = null, demo = null, nextT = 0, fpsCount = 0, fpsSince = 0, fpsShown = 0, avgLeft = 0, avgDone = null;
@@ -286,7 +361,7 @@ async function useStream(s, keep) {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = s; video.srcObject = s; await video.play();
   s.getVideoTracks()[0].onended = () => say('המצלמה התנתקה');
-  lag = 0; say('');
+  lag = 0; say(''); zoom = null;
   if (!(keep && bgReady && tier && Math.abs(video.videoWidth / video.videoHeight - tier.asp) < .01)) {
     tier = null; bgReady = false; light = [1, 1, 1]; seenH = video.videoHeight; pickTier(); initBackground(video.videoWidth, video.videoHeight);
   }
@@ -298,7 +373,10 @@ function storeInto(slot, w, h) {
   gl.viewport(0, 0, w, h); gl.useProgram(storeP.p);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camTex);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bgTex);
-  gl.uniform1i(storeP.u.cam, 0); gl.uniform1i(storeP.u.bg, 1); gl.uniform1i(storeP.u.cut, S.cut && bgReady ? 1 : 0);
+  gl.uniform1i(storeP.u.cam, 0); gl.uniform1i(storeP.u.bg, 1); gl.uniform1i(storeP.u.cut, S.cut && canCut() ? 1 : 0);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, whoTex); gl.uniform1i(storeP.u.who, 2);
+  { const W = video.videoWidth, H = video.videoHeight, b = whoBox; gl.uniform4f(storeP.u.box, b.x / W, 1 - (b.y + b.s) / H, b.s / W, b.s / H); }
+  gl.uniform1i(storeP.u.person, ai && (whoOn || !bgReady) ? 1 : 0); gl.uniform1i(storeP.u.staged, bgReady ? 1 : 0);
   gl.uniform3fv(storeP.u.light, light);
   gl.uniform1f(storeP.u.th, S.sens); gl.uniform2f(storeP.u.px, 1 / w, 1 / h);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -331,6 +409,7 @@ function onFrame(_, meta) {
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
 
+  findBody();
   if (avgLeft > 0) averageBackground();
   followLight();
 
@@ -561,7 +640,10 @@ const tinyNow = () => { tx.drawImage(video, 0, 0, 32, 18); return tx.getImageDat
 function autoGain(now) {
   let sum = 0, n = 0;
   for (let i = 0; i < now.length; i += 4) {
-    if (bgReady && tinyBg) {
+    if (whoPx) {
+      const p = i / 4, b = whoBox, x = Math.floor((((p % 32) + .5) / 32 * video.videoWidth - b.x) / b.s * ZOOM), y = Math.floor((((p >> 5) + .5) / 18 * video.videoHeight - b.y) / b.s * ZOOM);
+      if (x < 0 || y < 0 || x >= ZOOM || y >= ZOOM || whoPx[y * ZOOM + x] < 128) continue;
+    } else if (bgReady && tinyBg) {
       let diff = 0; for (let c = 0; c < 3; c++) diff += Math.abs(now[i + c] - Math.min(255, tinyBg[i + c] * light[c]));
       if (diff / 765 < S.sens * .7) continue;
     }
@@ -603,7 +685,7 @@ function say(t, text = typeof t === 'string') { $('big').textContent = t; $('big
 // Once a second, check that somebody is visible. After 10 seconds with nobody, explain what to do.
 let lost = false, empty = 0, lookFbo = null, lookTex = null;
 function lookForDancer() {
-  if (!bgReady || !S.cut || capturing || !frames.length) { empty = 0; lost = false; return; }
+  if (!canCut() || !S.cut || capturing || !frames.length) { empty = 0; lost = false; return; }
   const W = 64, H = 36, f = frames[frames.length - 1], px = new Uint8Array(W * H * 4);
   if (!lookFbo) { lookFbo = gl.createFramebuffer(); lookTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, lookTex);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, W, H); gl.bindFramebuffer(gl.FRAMEBUFFER, lookFbo);
@@ -643,7 +725,7 @@ function draw() {
   const fit = Math.min(W / tier.asp, H), w = fit * tier.asp / W, h = fit / H; // size in half-screens
   const now = performance.now() / 1000, list = [];
   // Until the empty stage is known, copies would only smear the room over itself
-  const n = S.cut && !bgReady ? 1 : S.count;
+  const n = S.cut && !canCut() ? 1 : S.count;
   const zoom = S.form === 'same' || n === 1 ? 1 : Math.min(1, 1 / (w * (S.spread + place(0, n).s * .6)));
   for (let i = 0; i < n; i++) {
     const f = i ? frameAt(now - i * S.delay + S.trim / 1000) : live && tier.h < live.h ? live : frames[frames.length - 1];
@@ -692,18 +774,18 @@ function refresh() {
   $('metroNote').textContent = `${S.beats === 1 ? 'פעימה אחת' : S.beats + ' פעימות'}, ואז הרקדנית הבאה נכנסת. הקצב: ${bpm} בדקה.` + (bpm > 300 ? ' זה מהיר מאוד, כדאי לבחור פחות פעימות.' : '');
   document.querySelectorAll('#form button').forEach(b => b.setAttribute('aria-pressed', b.dataset.f === S.form));
   $('spreadBox').hidden = S.form === 'same'; $('sensBox').hidden = !bgReady || !S.cut; $('cut').checked = S.cut; $('auto').checked = S.auto;
-  $('hint').hidden = !stream || !!demo || !S.cut || capturing || (bgReady && !lost);
-  $('hint').innerText = bgReady ? 'הקנון לא מזהה אף אחד בתמונה.\nאם את מול המצלמה: הנמיכי את "ניקוי שאריות רקע", או לחצי שוב "צילום במה ריקה" וצאי מהתמונה.'
+  $('hint').hidden = !stream || !!demo || !S.cut || capturing || (canCut() && !lost) || (aiLoad && !ai && !!$('big').textContent);
+  $('hint').innerText = ai ? 'לא רואה אף אחד בתמונה.\nעמדי כך שהמצלמה תראה את כל הגוף.' : bgReady ? 'הקנון לא מזהה אף אחד בתמונה.\nאם את מול המצלמה: הנמיכי את "ניקוי שאריות רקע", או לחצי שוב "צילום במה ריקה" וצאי מהתמונה.'
     : 'עכשיו רואים רק את המצלמה.\nכדי להתחיל את הקנון: לחצי "צילום במה ריקה" וצאי מהתמונה ל-10 שניות.';
   $('formNote').textContent = { same: 'כולן באותה במה. אם תלכי במסלול, העותקים ילכו אחרייך בדיוק באותו מסלול.',
     row: 'כל עותק עומד במקום אחר בשורה. הכי טוב כשאת רוקדת במקום.',
     circle: 'העותקים מסודרים סביב מעגל: את מקדימה, והאחרות מסביב ומאחור. הכי טוב כשאת רוקדת במקום.' }[S.form];
-  $('bgNote').textContent = bgReady ? 'רק הגוף שלך נשאר. אם המצלמה או התאורה זזו, צלמי שוב.'
+  $('bgNote').textContent = ai ? (bgReady ? 'הבמה צולמה. אם המצלמה זזה, צלמי שוב.' : 'לא חובה. הגוף מזוהה לבד. צילום במה ריקה יכול להוסיף פרטים קטנים, כמו אצבעות.') : bgReady ? 'רק הגוף שלך נשאר. אם המצלמה או התאורה זזו, צלמי שוב.'
     : 'לחצי וצאי מהתמונה. יש לך 7 שניות. אחר כך רק הגוף שלך יופיע על הקיר.';
   save(); if (tier) pickTier(); showStatus();
 }
 function showStatus() {
-  if (tier) $('status').textContent = `האחרונה נכנסת אחרי ${total()} שניות. המצלמה: ${video.videoWidth}×${video.videoHeight}, ${fpsShown} תמונות בשנייה, השהיה ${Math.round(lag)} אלפיות. העותקים: גובה ${tier.h}.`;
+  if (tier) $('status').textContent = `האחרונה נכנסת אחרי ${total()} שניות. המצלמה: ${video.videoWidth}×${video.videoHeight}, ${fpsShown} תמונות בשנייה, השהיה ${Math.round(lag)} אלפיות. העותקים: גובה ${tier.h}.` + (ai ? ` זיהוי הגוף: ${Math.round(aiMs)} אלפיות.` : '');
 }
 for (const k of ['count', 'delay', 'sens', 'spread', 'gain', 'vol', 'beats', 'trim']) $(k).oninput = e => { S[k] = +e.target.value; refresh(); };
 $('gain').addEventListener('input', () => { S.auto = false; refresh(); });
@@ -775,7 +857,7 @@ async function begin(open) {
     video.requestVideoFrameCallback(onFrame); requestAnimationFrame(draw);
     const awake = () => navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {});
     awake(); document.addEventListener('visibilitychange', () => { if (!document.hidden) awake(); });
-    if (demo) captureBackground();
+    if (demo) captureBackground(); else loadAI();
   } catch (e) { fail(e); }
 }
 $('go').onclick = () => begin(() => openCamera(S.cam));
