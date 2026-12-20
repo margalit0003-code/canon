@@ -996,20 +996,49 @@ addEventListener('beforeunload', e => { if (tape) e.preventDefault(); });
 
 /* ---------- Metronome ---------- */
 // Clicks are booked ahead on the sound card's own clock, so a busy picture cannot make them uneven.
-let audio = null, metroTimer = 0, beatStart = 0, beatN = 0;
-function metroFromNow() { if (audio) { beatStart = audio.currentTime + .25; beatN = 0; } }
+// Booked a whole second ahead, so a moment when the picture or the body detector holds the page
+// cannot make a click arrive too late and be dropped. The tick comes from a small worker, which
+// keeps going when the page is busy or hidden. Clicks already booked are taken back on a change.
+let audio = null, metroTimer = 0, beatStart = 0, beatN = 0, booked = [], ticker = null, awake = null;
+const AHEAD = 1;
+function unbook() { for (const b of booked) try { b.stop(); } catch (e) {} booked = []; }
+function metroFromNow() { if (audio) { unbook(); beatStart = audio.currentTime + .25; beatN = 0; } }
 function bookClicks() {
-  for (let t; (t = beatStart + beatN * S.delay / S.beats) < audio.currentTime + .2; beatN++) {
-    if (t < audio.currentTime - .05) continue;
+  if (!audio || !metroTimer) return;
+  if (audio.state !== 'running') { audio.resume(); return; }
+  const now = audio.currentTime;
+  booked = booked.filter(b => b.at > now - .2);
+  if (beatStart + beatN * S.delay / S.beats < now - 1) { // the page slept: start counting again from here, on the next beat
+    const step = S.delay / S.beats; beatN = Math.ceil((now + .05 - beatStart) / step); }
+  for (let t; (t = beatStart + beatN * S.delay / S.beats) < now + AHEAD; beatN++) {
+    if (t < now - .03) continue;
+    t = Math.max(t, now + .005);
     const first = beatN % S.beats === 0, o = audio.createOscillator(), g = audio.createGain();
     o.frequency.value = first ? 1500 : 900;
-    g.gain.setValueAtTime(S.vol * (first ? 1 : .55), t); g.gain.exponentialRampToValueAtTime(.0005, t + .06);
+    g.gain.setValueAtTime(0, 0); g.gain.setValueAtTime(S.vol * (first ? 1 : .55), t); g.gain.exponentialRampToValueAtTime(.0005, t + .06);
     o.connect(g).connect(audio.destination); if (clickTap) g.connect(clickTap); o.start(t); o.stop(t + .07);
+    o.at = t; booked.push(o);
   }
 }
+function startTicker() {
+  try {
+    if (!ticker) ticker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 100)'], { type: 'text/javascript' })));
+    ticker.onmessage = bookClicks; return;
+  } catch (e) { jot('metronome worker', e); }
+  ticker = { onmessage: null, fallback: setInterval(bookClicks, 100) };
+}
+function keepSpeakerAwake() { // projectors and Bluetooth speakers fall asleep in silence and swallow the next click
+  if (awake) return;
+  const n = audio.createBufferSource(), b = audio.createBuffer(1, audio.sampleRate, audio.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * 3e-4; // far below hearing
+  n.buffer = b; n.loop = true; n.connect(audio.destination); n.start(); awake = n;
+}
 async function toggleMetro() {
-  if (metroTimer) { clearInterval(metroTimer); metroTimer = 0; }
-  else { audio = audio || new AudioContext(); await audio.resume(); metroFromNow(); metroTimer = setInterval(bookClicks, 40); }
+  if (metroTimer) { metroTimer = 0; unbook(); }
+  else {
+    audio = audio || new AudioContext(); await Promise.race([audio.resume(), wait(1500)]);
+    metroTimer = 1; keepSpeakerAwake(); metroFromNow(); startTicker(); bookClicks();
+  }
   refresh();
 }
 
