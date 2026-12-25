@@ -1005,7 +1005,7 @@ function unbook() { for (const b of booked) try { b.stop(); } catch (e) {} booke
 function metroFromNow() { if (audio) { unbook(); beatStart = audio.currentTime + .25; beatN = 0; } }
 function bookClicks() {
   if (!audio || !metroTimer) return;
-  if (audio.state !== 'running') { audio.resume(); return; }
+  if (audio.state !== 'running') { audio.resume().catch(() => {}); return; }
   const now = audio.currentTime;
   booked = booked.filter(b => b.at > now - .2);
   if (beatStart + beatN * S.delay / S.beats < now - 1) { // the page slept: start counting again from here, on the next beat
@@ -1033,23 +1033,44 @@ function keepSpeakerAwake() { // projectors and Bluetooth speakers fall asleep i
   for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * 3e-4; // far below hearing
   n.buffer = b; n.loop = true; n.connect(audio.destination); n.start(); awake = n;
 }
+// An iPhone treats page sounds as ringtones: with the silent switch on they are muted. Declaring real
+// playback, like a music app, lets them through. Older iPhones get the same from a silent looping track.
+const APPLE = PHONE && /iPhone|iPad|Macintosh/.test(navigator.userAgent); let quiet = null;
+function soundLikeMusic(on) {
+  try {
+    if (navigator.audioSession) { navigator.audioSession.type = on ? 'playback' : 'auto'; return; }
+    if (!APPLE) return;
+    if (!quiet) { // one second of 8-bit silence
+      const v = new DataView(new ArrayBuffer(8044)), w = (at, t) => [...t].forEach((c, k) => v.setUint8(at + k, c.charCodeAt(0)));
+      w(0, 'RIFF'); v.setUint32(4, 8036, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); w(36, 'data'); v.setUint32(40, 8000, true);
+      for (let k = 44; k < 8044; k++) v.setUint8(k, 128);
+      quiet = new Audio(URL.createObjectURL(new Blob([v], { type: 'audio/wav' }))); quiet.loop = true; }
+    if (on) quiet.play().catch(e => jot('silent track', e)); else quiet.pause();
+  } catch (e) { jot('sound mode', e); }
+}
+// Phones stop the sound after a call, a lock or a camera change, and only a touch may start it again
+function wakeSound() { if (audio && metroTimer && audio.state !== 'running') { soundLikeMusic(true); audio.resume().catch(() => {}); } }
+for (const k of ['pointerup', 'touchend', 'click']) addEventListener(k, wakeSound, true);
 async function toggleMetro() {
-  if (metroTimer) { metroTimer = 0; unbook(); }
-  else {
-    audio = audio || new AudioContext(); await Promise.race([audio.resume(), wait(1500)]);
-    metroTimer = 1; keepSpeakerAwake(); metroFromNow(); startTicker(); bookClicks();
-  }
-  refresh();
+  if (metroTimer) { metroTimer = 0; unbook(); soundLikeMusic(false); return refresh(); }
+  metroTimer = 1; soundLikeMusic(true); // both this and the sound itself must start inside the touch
+  if (!audio) audio = new AudioContext();
+  audio.onstatechange = () => { if (metroTimer) { if (audio.state !== 'running') jot('sound ' + audio.state); refresh(); } };
+  const up = audio.resume().catch(e => jot('sound refused', e));
+  keepSpeakerAwake(); metroFromNow(); startTicker(); refresh();
+  await Promise.race([up, wait(1500)]); bookClicks(); refresh();
 }
 
 /* ---------- Controls ---------- */
 function refresh() {
   for (const k of ['count', 'delay', 'sens', 'spread', 'gain', 'vol', 'beats', 'trim']) $(k).value = S[k];
-  $('countV').textContent = S.count; $('delayV').textContent = S.delay; $('mirror').setAttribute('aria-pressed', S.mirror); $('metro').setAttribute('aria-pressed', !!metroTimer);
+  $('countV').textContent = S.count; $('delayV').textContent = S.delay; $('mirror').setAttribute('aria-pressed', S.mirror); $('metro').setAttribute('aria-pressed', !!metroTimer); $('metro').textContent = metroTimer ? 'המטרונום פועל' : 'מטרונום';
   $('metroBox').hidden = !metroTimer;
   $('beatsV').textContent = S.beats; $('trimV').textContent = S.trim;
   const bpm = Math.round(60 * S.beats / S.delay * 10) / 10;
-  $('metroNote').textContent = `${S.beats === 1 ? 'פעימה אחת' : S.beats + ' פעימות'}, ואז הרקדנית הבאה נכנסת. הקצב: ${bpm} בדקה.` + (bpm > 300 ? ' זה מהיר מאוד, כדאי לבחור פחות פעימות.' : '');
+  $('metroNote').textContent = `${S.beats === 1 ? 'פעימה אחת' : S.beats + ' פעימות'}, ואז הרקדנית הבאה נכנסת. הקצב: ${bpm} בדקה.` + (bpm > 300 ? ' זה מהיר מאוד, כדאי לבחור פחות פעימות.' : '')
+    + (metroTimer && audio && audio.state !== 'running' ? ' הצליל נעצר. געי במסך כדי להפעיל אותו.' : metroTimer && PHONE ? ' לא שומעים? הגבירי את עוצמת המדיה בטלפון, ובדקי שהוא לא מחובר לרמקול אחר.' : '');
   document.querySelectorAll('#form button').forEach(b => b.setAttribute('aria-pressed', b.dataset.f === S.form));
   $('spreadBox').hidden = S.form === 'same'; $('sensBox').hidden = !bgReady; $('auto').checked = S.auto;
   document.querySelectorAll('#look button').forEach(b => b.setAttribute('aria-pressed', !!b.dataset.v === S.back));
